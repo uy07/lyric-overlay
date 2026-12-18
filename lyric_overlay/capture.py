@@ -63,12 +63,48 @@ def _split_song(raw: str):
     return raw, ""
 
 
+_KUGOU_BRAND = "酷狗音乐"
+
+
+def _parse_kugou_title(raw: str):
+    """解析酷狗主窗口标题：它是“酷狗音乐 歌手 - 歌名 - ”的循环滚动字幕。
+
+    每次读到的标题只是整串在循环中某个位置的片段（可能把“酷狗音乐”拆到首尾），
+    这里把任意旋转还原为 (歌名, 歌手)；片段不完整（锚点被截断、尾部分隔符
+    缺失等）时返回 None，避免把半截标题当成一首新歌。
+    """
+    t = raw or ""
+    if len(t) < 8 or not t.strip():
+        return None
+    doubled = t + t
+    a = doubled.find(_KUGOU_BRAND)
+    while 0 <= a < len(t):
+        # 从锚点开始旋转出一个窗口长度的片段
+        r = doubled[a:a + len(t)]
+        rest = r[len(_KUGOU_BRAND):]
+        nxt = rest.find(_KUGOU_BRAND)
+        if nxt >= 0:
+            core = rest[:nxt]  # 窗口比一整圈还长：截到下一次锚点
+        else:
+            core = rest
+        # 完整的一圈以分隔符“ - ”结尾（含尾随空格），截断的片段不满足
+        if core.endswith(" - "):
+            body = core[:-3].strip()
+            if " - " in body:
+                artist, title = body.split(" - ", 1)
+                artist, title = artist.strip(), title.strip()
+                if artist and title:
+                    return title, artist
+        a = doubled.find(_KUGOU_BRAND, a + 1)
+    return None
+
+
 class PlayerWindows:
     """某个播放器进程的窗口信息集合。"""
     def __init__(self):
         self.name = ""          # 播放器显示名
         self.proc = ""          # 进程名
-        self.song_title = ""    # 从主窗口标题拿到的 "歌名 - 歌手"
+        self.song = None        # (歌名, 歌手)，从主窗口标题解析得到
         self.lyric_hwnd = 0     # 桌面歌词窗口句柄（0 表示未找到）
         self.lyric_title = ""   # 歌词窗口标题（旧版播放器可能直接放歌词）
 
@@ -83,9 +119,10 @@ class PlayerStrategy:
     """单个播放器的歌词采集策略基类。"""
     proc = ""
     name = ""
+    confirm_song = False  # True：歌曲信息需稳定一小段时间才生效（防滚动字幕瞬态误判）
 
-    def pick_song_title(self, cls, title, vis, w, h):
-        """从窗口特征提取歌曲信息（"歌名 - 歌手"），不是则返回 None。"""
+    def pick_song(self, cls, title, vis, w, h):
+        """从窗口特征提取歌曲信息 (歌名, 歌手)，不是则返回 None。"""
         return None
 
     def is_lyric_window(self, cls, title, ex, vis, on_screen, w, h) -> bool:
@@ -100,9 +137,9 @@ class PlayerStrategy:
 class QQMusicStrategy(PlayerStrategy):
     proc, name = "qqmusic.exe", "QQ音乐"
 
-    def pick_song_title(self, cls, title, vis, w, h):
+    def pick_song(self, cls, title, vis, w, h):
         if cls == "QQMusic_Daemon_Wnd" and title.strip():
-            return title
+            return _split_song(title)
         return None
 
     def is_lyric_window(self, cls, title, ex, vis, on_screen, w, h):
@@ -115,11 +152,12 @@ class QQMusicStrategy(PlayerStrategy):
 
 class KugouStrategy(PlayerStrategy):
     proc, name = "kugou.exe", "酷狗音乐"
+    confirm_song = True
 
-    def pick_song_title(self, cls, title, vis, w, h):
-        if vis and not _is_static_title(title) and w > 400 and h > 300:
-            return title
-        return None
+    def pick_song(self, cls, title, vis, w, h):
+        # 主窗口标题是“酷狗音乐 歌手 - 歌名 - ”循环滚动字幕（每次读到的是不同旋转片段），
+        # 由 _parse_kugou_title 还原；窗口最小化/收起时尺寸很小但标题仍可用，因此不限尺寸
+        return _parse_kugou_title(title)
 
     def is_lyric_window(self, cls, title, ex, vis, on_screen, w, h):
         return (vis and on_screen and cls == "kugou_ui"
@@ -134,9 +172,9 @@ class KugouStrategy(PlayerStrategy):
 class CloudMusicStrategy(PlayerStrategy):
     proc, name = "cloudmusic.exe", "网易云音乐"
 
-    def pick_song_title(self, cls, title, vis, w, h):
+    def pick_song(self, cls, title, vis, w, h):
         if cls == "OrpheusBrowserHost" and title.strip() and not _is_static_title(title):
-            return title
+            return _split_song(title)
         return None
 
     def is_lyric_window(self, cls, title, ex, vis, on_screen, w, h):
@@ -182,15 +220,15 @@ def _find_player_windows(mode="auto") -> list[PlayerWindows]:
             l, t, r, b = win32.window_rect(hwnd)
             w, h = r - l, b - t
             on_screen = l > -10000 and t > -10000
-            if not pw.song_title:
-                st = strategy.pick_song_title(cls, title, vis, w, h)
-                if st:
-                    pw.song_title = st
+            if not pw.song:
+                song = strategy.pick_song(cls, title, vis, w, h)
+                if song:
+                    pw.song = song
             if strategy.is_lyric_window(cls, title, ex, vis, on_screen, w, h):
                 candidates.append((hwnd, title))
         if candidates:
             pw.lyric_hwnd, pw.lyric_title = candidates[0]
-        if pw.song_title or pw.lyric_hwnd:
+        if pw.song or pw.lyric_hwnd:
             players.append(pw)
     return players
 
@@ -395,6 +433,8 @@ class CaptureThread(QThread):
         self._ocr = None
         self._ocr_failed = False
         self._mode = None           # 上次轮询使用的播放器模式（切换时重置状态）
+        self._pending_song = None   # 待确认的歌曲 key（需连续稳定后才切歌）
+        self._pending_song_at = 0.0
 
     def run(self):
         # MTA 模式：WinRT OCR 要求
@@ -415,6 +455,15 @@ class CaptureThread(QThread):
         if s != self._last_status:
             self._last_status = s
             self.status.emit(s)
+
+    def _accept_song(self, title, artist, player):
+        """确认切歌：重置歌词采集状态并通知界面。"""
+        self._last_song = (title, artist, player)
+        self._last_lyric = None
+        self._pending_pairs = None
+        self._pending_texts = None
+        self._song_at = time.monotonic()
+        self.song_changed.emit(title, artist, player)
 
     def _emit_lyrics(self, lines, pick=0, confident=False):
         """仅当歌词（或当前句判定）变化时发信号。"""
@@ -505,6 +554,7 @@ class CaptureThread(QThread):
             self._last_capture = None
             self._pending_pairs = None
             self._pending_texts = None
+            self._pending_song = None
         players = _find_player_windows(mode)
         if not players:
             if mode in PLAYER_MODES:
@@ -516,16 +566,25 @@ class CaptureThread(QThread):
         active = next((p for p in players if p.lyric_hwnd), players[0])
 
         # 1) 歌名变化 -> 重置歌词状态并通知界面
-        if active.song_title:
-            title, artist = _split_song(active.song_title)
+        if active.song:
+            title, artist = active.song
             key = (title, artist, active.name)
-            if key != self._last_song:
-                self._last_song = key
-                self._last_lyric = None
-                self._pending_pairs = None
-                self._pending_texts = None
-                self._song_at = time.monotonic()
-                self.song_changed.emit(title, artist, active.name)
+            if key == self._last_song:
+                self._pending_song = None
+            else:
+                strategy = STRATEGIES.get(active.proc)
+                if strategy is not None and strategy.confirm_song:
+                    # 需稳定确认：酷狗标题滚动时个别旋转片段可能被误解析，
+                    # 连续一小段时间得到同一首歌才真正切歌，避免悬浮窗反复重置
+                    now = time.monotonic()
+                    if self._pending_song != key:
+                        self._pending_song = key
+                        self._pending_song_at = now
+                    elif now - self._pending_song_at >= 0.8:
+                        self._pending_song = None
+                        self._accept_song(title, artist, active.name)
+                else:
+                    self._accept_song(title, artist, active.name)
 
         if not active.lyric_hwnd:
             self._emit_status(f"{active.name} 正在播放，但未找到桌面歌词窗口 —— 请在播放器中开启「桌面歌词」")
