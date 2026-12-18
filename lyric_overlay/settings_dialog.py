@@ -493,7 +493,8 @@ class LyricLibraryDialog(QDialog):
         root.setSpacing(10)
         tip = QLabel("点「导入歌词…」会自动读取剪贴板里的歌词（剪贴板没有歌词时改为选择文件），"
                      "并自动过滤制作名单、署名信息等非歌词行；从剪贴板导入时会按首行（如“歌名 - 歌手”）"
-                     "自动识别歌名/歌手；非中文歌词自带的中文译文会自动与原文配对，当前句同时显示原文和译文。"
+                     "自动识别歌名/歌手；非中文歌词自带的中文译文会自动与原文配对，只显示主要原文语言"
+                     "（译文不显示，仅用于同步当前句）。"
                      "保存后按「歌名+歌手」自动匹配，命中时优先于联网歌词。支持纯文本或带 [00:12.34] 时间戳的 LRC。")
         tip.setWordWrap(True)
         tip.setStyleSheet("color: #8b93a4; font-size: 12px;")
@@ -675,7 +676,7 @@ class LyricLibraryDialog(QDialog):
             "说明：纯文本歌词（无时间戳）由桌面歌词同步当前句；\n"
             "带时间戳的 LRC 会保留时间标签；导入与播放器桌面歌词同一版本的\n"
             "歌词时，当前句对得最准。酷狗复制非中文歌曲歌词时自带的中文译文\n"
-            "会自动与原文配对（不再当成独立歌词行），当前句同时显示原文+译文。"))
+            "会自动与原文配对、只显示主要原文语言（译文不显示，仅用于同步当前句）。"))
 
     def _open_library_folder(self):
         """打开歌词库文件夹，提示可把歌词文件粘贴进去再导入。"""
@@ -731,7 +732,7 @@ class LyricLibraryDialog(QDialog):
                     and not is_timed_entry(entries[0])):
                 paired = sum(1 for e in entries if len(e) > 1 and e[1])
                 if paired:
-                    notes.append(f"识别到双语对照 {paired} 句，当前句将同时显示原文和译文")
+                    notes.append(f"识别到双语对照 {paired} 句，只显示主要原文语言（译文不显示）")
         if removed:
             notes.append(f"已自动过滤 {removed} 行非歌词内容")
         note = ("，" + "；".join(notes)) if notes else ""

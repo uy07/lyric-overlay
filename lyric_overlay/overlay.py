@@ -91,6 +91,7 @@ class LyricOverlay(QWidget):
         self.lyrics: list[str] = []     # 联网取到的整首歌歌词
         self.lyric_times: list[int] = []  # 与 lyrics 一一对应的时间戳(毫秒)
         self.lyric_trans: list[str] = []  # 与 lyrics 一一对应的随歌词自带译文（双语对照）
+        self._bilingual = False         # 双语对照歌词：只显示主要原文，不显示/不联网翻译
         self.lyric_index = None         # 当前句在整首歌词中的下标
         self.translations = {}          # 原文 -> 中文翻译缓存
         self.song_title = ""
@@ -182,6 +183,7 @@ class LyricOverlay(QWidget):
         self.song_title, self.song_artist, self.player_name = title, artist, player
         self.history.reset()
         self.lyrics, self.lyric_times, self.lyric_trans = [], [], []
+        self._bilingual = False
         self.lyric_index = None
         self._anchor = None
         self._paused = False
@@ -224,6 +226,7 @@ class LyricOverlay(QWidget):
             self.lyrics = list(lines or [])
             self.lyric_times = []
             self.lyric_trans = [""] * len(self.lyrics)
+        self._bilingual = any(self.lyric_trans)
         self.lyric_index = None
         self._anchor = None
         self._paused = False
@@ -257,6 +260,7 @@ class LyricOverlay(QWidget):
             # 关闭：清空整首歌词，回退历史模式
             self.lyrics, self.lyric_times = [], []
             self.lyric_trans = []
+            self._bilingual = False
             self.lyric_index = None
             self._anchor = None
             self._ocr_sync = False
@@ -581,10 +585,9 @@ class LyricOverlay(QWidget):
         return ""
 
     def _announce_current(self):
-        """当前句变化时，按需请求翻译（已有随歌词导入的译文则不再联网翻译）。"""
+        """当前句变化时，按需请求翻译（双语对照歌词只显示原文，不联网翻译）。"""
         if (self.config["translate_enabled"] and self.lyrics
-                and self.lyric_index is not None
-                and not self._baked_translation(self.lyric_index)):
+                and self.lyric_index is not None and not self._bilingual):
             self.request_translation.emit(self.lyrics[self.lyric_index])
 
     def _scroll_to_new(self):
@@ -893,10 +896,9 @@ class LyricOverlay(QWidget):
             p.setPen(draw)
             p.drawText(QRectF(pad, y, tw, line_h),
                        align | Qt.AlignmentFlag.AlignVCenter, line)
-            # 当前句下方：显示中文翻译（小字；优先用随歌词导入的译文）
-            if is_current and c["translate_enabled"]:
-                zh = (self._baked_translation(self.lyric_index)
-                      or self.translations.get(line))
+            # 当前句下方：显示中文翻译（小字；双语对照歌词只显示原文，不显示译文）
+            if is_current and c["translate_enabled"] and not self._bilingual:
+                zh = self.translations.get(line)
                 if zh:
                     p.setFont(self._font(max(10, int(c["font_size"] * 0.5))))
                     p.setPen(QColor(255, 255, 255, 175))
