@@ -1,0 +1,927 @@
+"""无边框、半透明、置顶的歌词悬浮窗。"""
+import difflib
+import time
+
+from PySide6.QtCore import (Qt, QPoint, QPointF, QRectF, QTimer,
+                          QVariantAnimation, Property, Signal)
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QPainter, QPainterPath,
+                         QPolygonF, QRadialGradient, QTransform)
+from PySide6.QtWidgets import QWidget
+
+from . import win32
+from .lyric_source import is_credit_line
+
+
+class LyricHistory:
+    """按时间顺序记录歌词历史。
+
+    lines 只追加：每句新歌词按到达顺序追加（最新一句的 OCR 抖动原地修正）；
+    next_lines 单独保存播放器给出的预告句，避免它们被乱序插入到历史里。
+    """
+
+    def __init__(self):
+        self.lines: list[str] = []
+        self.next_lines: list[str] = []
+
+    def reset(self):
+        self.lines = []
+        self.next_lines = []
+
+    def feed(self, incoming: list[str]):
+        """喂入一次识别结果（incoming[0] 为当前句，其余为预告）。"""
+        if not incoming:
+            return False
+        current = incoming[0]
+        advanced = False
+        if self.lines and self.lines[-1] == current:
+            pass  # 同一句：无变化
+        elif (self.lines
+              and difflib.SequenceMatcher(None, self.lines[-1], current).ratio() > 0.75):
+            self.lines[-1] = current  # 末句是 OCR 抖动：原地修正
+        else:
+            self.lines.append(current)  # 新的一句：追加到历史
+            advanced = True
+        # 预告句单列保存，排除与当前句重复/相似的项
+        self.next_lines = [
+            nxt for nxt in incoming[1:]
+            if nxt != current
+            and not (self.lines
+                     and difflib.SequenceMatcher(None, current, nxt).ratio() > 0.75)
+        ]
+        return advanced
+
+    def window(self, before: int, after: int):
+        """取显示窗口：返回 [(相对偏移, 文本, 是否当前)]，负=过去，正=未来。"""
+        if not self.lines:
+            return []
+        idx = len(self.lines) - 1
+        rows = [(i - idx, self.lines[i], i == idx)
+                for i in range(max(0, idx - before), idx + 1)]
+        rows += [(k + 1, t, False) for k, t in enumerate(self.next_lines[:after])]
+        return rows
+
+
+class LyricOverlay(QWidget):
+    request_translation = Signal(str)
+    online_lyrics_requested = Signal(str, str)
+    geometry_changed = Signal()
+
+    # OCR 对齐参数：OCR 只负责“定位起点 / 纠正大偏移”，逐句推进以 LRC 时间轴为准。
+    # 播放器桌面歌词的高亮切换常比真实演唱早半句左右，不能拿来直接跳句。
+    _OCR_LAG = 0.6           # OCR 连续确认后发出的平均滞后（秒），用于回推行起点
+    _SEEK_DESYNC = 3.0       # 位置差超过该值才视为拖动进度/重播（秒）
+    _CONFIRM = 0.45          # 大偏移需 OCR 持续确认的时长（秒）
+    _PHASE_DEADZONE = 0.45   # 相位误差小于该值不修正（秒）
+    _PHASE_CLAMP = 0.9       # 单次相位修正上限（秒），防止误读造成跳变
+
+    def __init__(self, config):
+        super().__init__(
+            None,
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool,
+        )
+        self.config = config
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        # ---- 歌词状态 ----
+        self.history = LyricHistory()   # 已唱历史（离线回退用）
+        self.lyrics: list[str] = []     # 联网取到的整首歌歌词
+        self.lyric_times: list[int] = []  # 与 lyrics 一一对应的时间戳(毫秒)
+        self.lyric_index = None         # 当前句在整首歌词中的下标
+        self.translations = {}          # 原文 -> 中文翻译缓存
+        self.song_title = ""
+        self.song_artist = ""
+        self.player_name = ""
+        self.status_text = "等待播放器…"
+        # 时间轴： (单调时钟秒, 该秒对应的歌词毫秒, 下标)，用于按时切句
+        self._anchor = None
+        self._paused = False            # 播放器疑似暂停时冻结时间轴
+        self._ocr_index = None          # 最近一次 OCR 对齐到的下标
+        self._ocr_since = 0.0           # 该下标首次出现的时间
+        self._fwd_index = None          # 待确认的前跳下标（大偏移纠错）
+        self._fwd_since = 0.0
+        self._back_index = None         # 待确认的回退下标（重播/拖动进度）
+        self._back_since = 0.0
+        self._song_at = 0.0             # 切歌时刻（无 OCR 时按歌曲开头推算）
+        # 系统媒体会话时钟（首选）： (位置毫秒, 采样时单调时钟, 播放中, 倍速)
+        self._media = None
+        # 歌词来源与“当前句同步方式”：库歌词/无时间戳歌词由桌面歌词同步
+        self._lyric_src = "online"
+        self._ocr_sync = False
+        self._sync_pos = None           # 上次同步时的媒体位置，用于发现拖动进度
+        self._ocr_at = 0.0              # 最近一次收到 OCR 歌词的时刻
+        self._sync_at = 0.0             # 最近一次库歌词换句的时刻
+        self._jump_index = None         # 待确认的大跨度跳句目标
+        self._jump_at = 0.0
+        # ---- 交互状态 ----
+        self._drag_pos = None           # 拖动起点
+        self._resizing = False          # 是否正在拖拽缩放
+        self._resize_start = None       # 缩放起点(全局坐标, 宽, 高)
+        self._scroll_offset = 0.0       # 滚动动画偏移（1->0）
+
+        # 切歌/换句时的滚动动画
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(180)
+        self._anim.valueChanged.connect(self._on_anim)
+
+        # 100ms 时间轴：按 LRC 时间戳推进当前句，OCR 只做校准
+        self._timer = QTimer(self)
+        self._timer.setInterval(100)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+
+        self.apply_config()
+
+    # ---- 配置应用 ----
+    def apply_config(self):
+        """按当前配置设置透明度、尺寸与位置。"""
+        c = self.config
+        self.setWindowOpacity(c["opacity"])
+        self.setFixedWidth(c["width"])
+        if c.get("height", 0) > 0:
+            self.setFixedHeight(c["height"])  # 用户指定高度
+        else:
+            self._recalc_height()             # 自动高度
+        self.move(c["x"], c["y"])
+        self.update()
+
+    def _font(self, size, bold=False):
+        """构造统一的字体（关闭 hinting 让缩放更平滑）。"""
+        f = QFont(self.config["font_family"], size)
+        f.setBold(bold)
+        f.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+        return f
+
+    def _recalc_height(self):
+        """按行数与字号自动计算面板高度。"""
+        c = self.config
+        line_h = QFontMetrics(self._font(c["font_size"])).height()
+        slot = line_h + int(line_h * 0.55)  # 每行占位（含行距）
+        title_h = QFontMetrics(self._font(self._title_size(), True)).height()
+        artist_h = QFontMetrics(self._font(self._artist_size())).height()
+        header = title_h + artist_h + 14
+        self.setFixedHeight(header + c["line_count"] * slot + 28)
+
+    def _title_size(self):
+        return max(14, int(self.config["font_size"] * 0.62))
+
+    def _artist_size(self):
+        return max(11, int(self.config["font_size"] * 0.45))
+
+    # ---- 公开槽函数 ----
+    @staticmethod
+    def _ratio(a, b):
+        return difflib.SequenceMatcher(None, a or "", b or "").ratio()
+
+    def set_song(self, title, artist, player):
+        """切歌：清空历史、时间轴与整首歌词状态。"""
+        self.song_title, self.song_artist, self.player_name = title, artist, player
+        self.history.reset()
+        self.lyrics, self.lyric_times = [], []
+        self.lyric_index = None
+        self._anchor = None
+        self._paused = False
+        self._ocr_index = None
+        self._ocr_since = 0.0
+        self._fwd_index = None
+        self._fwd_since = 0.0
+        self._back_index = None
+        self._back_since = 0.0
+        self._sync_pos = None
+        self._ocr_at = 0.0
+        self._sync_at = 0.0
+        self._jump_index = None
+        self._jump_at = 0.0
+        self._song_at = time.monotonic()
+        self.update()
+
+    def set_lyrics(self, title, artist, lines, source="online"):
+        """收到联网整首歌词：加载文本与时间戳，尝试定位当前句。"""
+        # 迟到的结果（歌曲已切换）直接丢弃
+        if title != self.song_title or artist != self.song_artist:
+            return
+        if not self.config.get("online_lyrics", True):
+            return
+        now = time.monotonic()
+        if lines and isinstance(lines[0], (tuple, list)) and len(lines[0]) == 2:
+            self.lyric_times = [int(e[0]) for e in lines]
+            self.lyrics = [str(e[1]) for e in lines]
+        else:
+            # 兼容无时间戳的纯文本歌词（此时只能靠 OCR 定位）
+            self.lyrics = list(lines or [])
+            self.lyric_times = []
+        self.lyric_index = None
+        self._anchor = None
+        self._paused = False
+        self._ocr_index = None
+        self._ocr_since = 0.0
+        self._fwd_index = None
+        self._fwd_since = 0.0
+        self._back_index = None
+        self._back_since = 0.0
+        # 歌词库歌词（以及无时间戳歌词）的当前句由桌面歌词同步，内容仍用库内原文
+        self._lyric_src = source
+        self._ocr_sync = source == "library" or not self.lyric_times
+        self._sync_pos = None
+        self._ocr_at = now
+        self._sync_at = 0.0
+        self._jump_index = None
+        self._jump_at = 0.0
+        # 歌词在切歌后很快到达：以切歌时刻为歌曲 0 点，OCR 失效也能按时推进
+        if self.lyric_times and 0 <= now - self._song_at <= 20:
+            self._anchor = (self._song_at, 0, -1)
+        if self.history.lines:
+            if self._ocr_sync:
+                self._sync_from_ocr([self.history.lines[-1]])
+            else:
+                self._apply_alignment(self._align(self.history.lines[-1]))
+        self.update()
+
+    def set_online_lyrics(self, flag):
+        """开关“整首歌词（联网）”模式。"""
+        if not flag:
+            # 关闭：清空整首歌词，回退历史模式
+            self.lyrics, self.lyric_times = [], []
+            self.lyric_index = None
+            self._anchor = None
+            self._ocr_sync = False
+            self.update()
+        elif self.song_title and not self.lyrics:
+            # 开启：若当前有歌且未加载，则请求联网获取
+            self.online_lyrics_requested.emit(self.song_title, self.song_artist)
+
+    def set_media_clock(self, sample):
+        """系统媒体会话采样（首选时钟）；None 表示不可用，退回 OCR 推算。"""
+        if sample is None:
+            if self._media is not None:
+                # 会话消失：把最后的位置固化回锚点，时钟不中断
+                pos = self._media_position()
+                self._media = None
+                if pos is not None and self.lyric_times:
+                    self._anchor = (time.monotonic(), pos, self.lyric_index or 0)
+            return
+        pos_ms, playing, rate, _dur, title, artist = sample
+        if not self._media_matches_song(title, artist):
+            # 媒体会话来自另一首歌/另一个播放器：不采用，避免拿错时钟
+            self._media = None
+            return
+        self._media = (float(pos_ms), time.monotonic(), bool(playing), float(rate or 1.0))
+        self._paused = False
+
+    def _media_matches_song(self, title, artist):
+        """核对媒体会话是否是当前显示的歌（宁可退回 OCR 也不拿错时钟）。"""
+        if not title or not self.song_title:
+            return True
+
+        def n(s):
+            return "".join(str(s or "").lower().split())
+
+        nt, nm = n(title), n(self.song_title)
+        if nt and nm and nt != nm and nt not in nm and nm not in nt:
+            import difflib
+            if difflib.SequenceMatcher(None, nt, nm).ratio() < 0.5:
+                return False
+        na, nb = n(artist), n(self.song_artist)
+        if na and nb and na not in nb and nb not in na:
+            import difflib
+            if difflib.SequenceMatcher(None, na, nb).ratio() < 0.4:
+                return False
+        return True
+
+    def _media_position(self, now=None):
+        """媒体会话给出的播放位置（毫秒）；不可用或数据过旧时返回 None。"""
+        if self._media is None:
+            return None
+        pos_ms, at, playing, rate = self._media
+        now = time.monotonic() if now is None else now
+        if now - at > 4.0:  # 采样线程停了：不能继续外推
+            return None
+        return pos_ms + ((now - at) * rate * 1000.0 if playing else 0.0)
+
+    def _raw_position(self, now=None):
+        """估算不含同步偏移的播放位置（毫秒）；无法估算时返回 None。
+
+        优先用系统媒体会话的真实位置；拿不到时才用“锚点 + 墙钟”推算。
+        """
+        media = self._media_position(now)
+        if media is not None:
+            return media
+        if self._anchor is not None:
+            a_t, a_ms, _ = self._anchor
+            now = time.monotonic() if now is None else now
+            return a_ms + (now - a_t) * 1000.0
+        t = time.monotonic()
+        if self.lyric_times and 0 <= t - self._song_at <= 20:
+            return (t - self._song_at) * 1000.0
+        return None
+
+    def _position_ms(self):
+        """用于显示的播放位置：时间轴位置 + 用户同步偏移。"""
+        pos = self._raw_position()
+        if pos is None:
+            return None
+        return pos + float(self.config.get("sync_offset", 0.0)) * 1000.0
+
+    def _align(self, current):
+        """把当前演唱行定位到整首歌词列表中的下标，无法定位时返回 None。
+
+        文本相似度优先；重复句（副歌）再按“离当前播放位置最近”挑选，
+        这样歌曲中途加载歌词也不会落到第一次出现的位置。
+        """
+        if not self.lyrics or not current:
+            return None
+
+        def r(a, b):
+            return difflib.SequenceMatcher(None, a, b).ratio()
+
+        n = len(self.lyrics)
+        pos = self._raw_position()
+        best_score = -1.0
+        best_i = None
+        for i in range(n):
+            v = r(current, self.lyrics[i])
+            if v < 0.7:
+                continue
+            score = v
+            if pos is not None and self.lyric_times:
+                # 距播放位置越远扣分越多（最多 0.2），用于区分重复句
+                score -= min(abs(self.lyric_times[i] - pos) / 15000.0, 0.2)
+            if score > best_score + 1e-9:
+                best_score, best_i = score, i
+        return best_i
+
+    def _reanchor(self, index):
+        """以 OCR 观测重设时间轴：观测时刻回推 OCR 滞后，得到该句的真实起点。"""
+        if not self.lyric_times:
+            return
+        index = max(0, min(int(index), len(self.lyric_times) - 1))
+        self._anchor = (time.monotonic() - self._OCR_LAG,
+                        self.lyric_times[index], index)
+
+    def _nudge_phase(self, index, now):
+        """用一次真实的换句观测微调整首歌的相位，纠正整体偏早/偏晚。
+
+        观测时刻约等于“该句起点 + OCR 滞后”，与时间轴当前位置对比即可得到
+        相位误差；小误差不动，大误差限幅修正，避免把误读当成跳转。
+        """
+        if self._anchor is None or not self.lyric_times:
+            return
+        pos = self._raw_position(now)
+        if pos is None:
+            return
+        err = (self.lyric_times[index] + self._OCR_LAG * 1000.0) - pos
+        if abs(err) < self._PHASE_DEADZONE * 1000.0:
+            return
+        err = max(-self._PHASE_CLAMP * 1000.0,
+                  min(self._PHASE_CLAMP * 1000.0, err))
+        a_t, a_ms, idx = self._anchor
+        self._anchor = (a_t, a_ms + err, idx)
+
+    def _set_index(self, index):
+        """更新当前句下标（只负责显示，不调整时间轴）。"""
+        if not self.lyrics:
+            return
+        index = max(0, min(int(index), len(self.lyrics) - 1))
+        self.lyric_index = index
+        self._scroll_to_new()
+        self._announce_current()
+
+    def _apply_alignment(self, index, transition=False):
+        """处理一次 OCR 对齐结果。
+
+        时间轴负责逐句推进；OCR 只在三种情况下介入：
+        - 尚未定位（歌曲中途加载）：以 OCR 为起点重锚；
+        - 暂停恢复 / 大偏移（拖动进度、重播）：确认后重锚；
+        - 真实换句时微调相位（纠正整首歌偏早/偏晚）。
+        OCR 比时间轴“超前”且差距不大时一律忽略——播放器桌面歌词的高亮
+        常比真实演唱早半句，若直接跟随就会半句一跳。
+        """
+        if index is None:
+            return
+        now = time.monotonic()
+        if index != self._ocr_index:
+            self._ocr_index = index
+            self._ocr_since = now
+        if self._media_position(now) is not None:
+            return  # 有真实播放位置时，OCR 不参与切句
+        if self._paused:
+            # 恢复播放后 OCR 给出的位置最可靠，重新对时
+            self._paused = False
+            self._reanchor(index)
+            self._set_index(index)
+            return
+        if self.lyric_index is None:
+            self._reanchor(index)
+            self._set_index(index)
+            return
+        cur = self.lyric_index
+        if index == cur:
+            if transition:
+                self._nudge_phase(index, now)
+            return
+        if index > cur:
+            pos = self._raw_position(now)
+            if pos is None:
+                return
+            desync = self.lyric_times[index] - pos
+            if desync <= self._SEEK_DESYNC * 1000.0:
+                return  # OCR 领先时间轴：等时间轴自己推进到该句
+            # 大偏移（拖动进度）：需持续确认后再重锚
+            if self._fwd_index != index:
+                self._fwd_index = index
+                self._fwd_since = now
+                return
+            if now - self._fwd_since >= self._CONFIRM:
+                self._fwd_index = None
+                self._reanchor(index)
+                self._set_index(index)
+            return
+        # 回退：仅落后一句通常是 OCR 确认延迟；连续多句才视为重播/拖动进度
+        if cur - index < 2:
+            return
+        if self._back_index != index:
+            self._back_index = index
+            self._back_since = now
+            return
+        if now - self._back_since >= self._CONFIRM:
+            self._back_index = None
+            self._reanchor(index)
+            self._set_index(index)
+
+    def _sync_from_ocr(self, window, pick=0, confident=False):
+        """歌词库/无时间戳歌词：用桌面歌词窗口同步当前句。
+
+        显示内容始终是库内原文；OCR 只提供“唱到哪一句”。规则：
+        - 高亮信号可信（字号/亮度/色度差异明显）：直接采信高亮行；
+        - 否则当前句只要还出现在窗口里就不前跳，等它消失后再推进
+          （双行歌词把预告行也显示出来，这是“提前一句”的根源）；
+        - 制作名单行忽略；大跨度跳句需连续两次确认（拖动进度立即生效）。
+        """
+        if not self.lyrics or not window:
+            return
+        # 制作名单（词/曲/编曲/混音…）不是歌词：当前句是名单时整批忽略。
+        # 不能把名单后的预告行当当前句，否则会提前一句跳。
+        if not window[0] or is_credit_line(window[0]):
+            return
+        window = [t for t in window if t and not is_credit_line(t)]
+        if not window:
+            return
+        cur = self.lyric_index
+        now = time.monotonic()
+        media = self._media_position(now)
+        seek = False
+        if media is not None:
+            if self._sync_pos is not None and abs(media - self._sync_pos) > 4000:
+                seek = True
+            self._sync_pos = media
+
+        hint = str(self.config.get("current_line_pick", "auto"))
+        if hint == "first":
+            pick, confident = 0, True
+        elif hint == "last":
+            pick, confident = len(window) - 1, True
+        pick = max(0, min(int(pick), len(window) - 1))
+
+        if not confident and cur is not None and not seek \
+                and now - self._sync_at <= 20.0:
+            # 窗口首行（当前句所在行）仍是当前句：视为尚未换句。
+            # 用高相似度，避免把“下一句与当前句相近”误判为还没换句
+            if self._ratio(self.lyrics[cur], window[0]) >= 0.88:
+                self._jump_index = None
+                return
+
+        incoming = window[pick:] if confident else window
+        index = self._match_pair(incoming, cur, seek)
+        if index is None:
+            return
+        if index == cur:
+            self._jump_index = None
+            return
+        # 大跨度跳句（3 行以上）需连续两次识别一致才应用，
+        # 避免个别错字偶然匹配到别的段落；高亮可信或拖动进度时立即应用
+        if cur is not None and not seek and not confident and abs(index - cur) > 2:
+            if not (self._jump_index == index and now - self._jump_at <= 2.0):
+                self._jump_index = index
+                self._jump_at = now
+                return
+        self._jump_index = None
+        self._paused = False
+        self._sync_at = now
+        self._set_index(index)
+        self.update()
+
+    def _match_pair(self, incoming, cur, seek):
+        """把 OCR 的当前句（及其预告句）匹配到歌词库中的下标。"""
+        current = incoming[0]
+        nxt = next((t for t in incoming[1:] if t), None)
+        n = len(self.lyrics)
+
+        def r(a, b):
+            return difflib.SequenceMatcher(None, a, b).ratio()
+
+        lo, hi = 0, n
+        if cur is not None and not seek:
+            lo = max(0, cur - 2)
+            hi = min(n, cur + 9)
+        best_i, best_score = None, 0.0
+        for i in range(lo, hi):
+            v = r(current, self.lyrics[i])
+            if nxt and i + 1 < n:
+                v += 0.5 * r(nxt, self.lyrics[i + 1])
+            # 轻微偏好顺序推进：避免重复句在窗口内来回跳
+            if cur is not None:
+                if i > cur + 1:
+                    v -= 0.01 * (i - cur - 1)
+                elif i < cur:
+                    v -= 0.02 * (cur - i)
+            if v > best_score:
+                best_i, best_score = i, v
+        if best_i is None or r(current, self.lyrics[best_i]) < 0.5:
+            return None
+        return best_i
+
+    def _announce_current(self):
+        """当前句变化时，按需请求翻译。"""
+        if (self.config["translate_enabled"] and self.lyrics
+                and self.lyric_index is not None):
+            self.request_translation.emit(self.lyrics[self.lyric_index])
+
+    def _scroll_to_new(self):
+        """换句滚动动画。"""
+        self._anim.stop()
+        self._scroll_offset = 1.0
+        self._anim.setStartValue(1.0)
+        self._anim.setEndValue(0.0)
+        self._anim.start()
+
+    def _tick(self):
+        """每 100ms 按时间轴推进当前句；无真实播放位置时用 OCR 判暂停。"""
+        if not self.lyric_times or not self.lyrics:
+            return
+        now = time.monotonic()
+        if self._ocr_sync:
+            # 库歌词/无时间戳歌词的当前句由桌面歌词同步；
+            # 仅当长时间收不到 OCR（如桌面歌词被关掉）且歌词带时间戳时才退回时间轴
+            if time.monotonic() - self._ocr_at <= 15.0:
+                return
+        target = self._position_ms()
+        if target is None:
+            return
+        media = self._media_position(now) is not None
+        n = len(self.lyrics)
+
+        if self.lyric_index is None:
+            # 尚未定位：等时间轴走到第一句再进入
+            i = -1
+            for j in range(n):
+                if self.lyric_times[j] <= target:
+                    i = j
+                else:
+                    break
+            if i >= 0:
+                self._set_index(i)
+                self.update()
+            return
+
+        if self._paused and not media:
+            return
+
+        # 先按时推进到“应显示”的句子，但不急着应用
+        cur = self.lyric_index
+        i = cur
+        while i + 1 < n and self.lyric_times[i + 1] <= target:
+            i += 1
+
+        if not media:
+            # 暂停检测：本应换句，但 OCR 已落后且长期没动 -> 判定播放器暂停
+            if i > cur and self._ocr_index is not None and i > self._ocr_index:
+                ref = self._ocr_index
+                gap = ((self.lyric_times[ref + 1] - self.lyric_times[ref]) / 1000.0
+                       if ref + 1 < n else 8.0)
+                if now - self._ocr_since > max(3.0, gap + 1.2):
+                    self._paused = True
+                    return
+
+        if i > cur:
+            self._set_index(i)
+            self.update()
+
+    def _rows(self, focus, after):
+        """生成要显示的歌词行。
+
+        有整首歌词且已定位 -> 以当前句为中心取前后若干行（上方已唱、下方待唱）；
+        否则回退到历史模式（只能显示已有历史 + 播放器给的预告）。
+        """
+        if self.lyrics and self.lyric_index is not None:
+            idx = self.lyric_index
+            rows = []
+            for k in range(focus + 1 + after):
+                i = idx - focus + k
+                if 0 <= i < len(self.lyrics):
+                    rows.append((k - focus, self.lyrics[i], i == idx))
+            return rows
+        return self.history.window(focus, after)
+
+    def feed_lyrics(self, window, pick=0, confident=False):
+        """接收一次识别结果（窗口全部行 + 当前句判定）。
+
+        历史模式按判定行追加；库歌词/无时间戳歌词由窗口同步当前句。
+        """
+        window = [t for t in (window or []) if t]
+        if not window:
+            return
+        pick = max(0, min(int(pick), len(window) - 1))
+        current = window[pick:]
+        # 出现新句 -> 触发滚动动画；只有“真实换句”才允许用于相位校准
+        advanced = self.history.feed(current)
+        if advanced:
+            self._scroll_to_new()
+        self._ocr_at = time.monotonic()
+        if self._ocr_sync:
+            self._sync_from_ocr(window, pick, confident)
+        else:
+            self._apply_alignment(self._align(window[pick]), transition=advanced)
+        self.update()
+
+    def on_translation(self, original, chinese):
+        """收到翻译结果：缓存并重绘。"""
+        self.translations[original] = chinese
+        self.update()
+
+    def set_status(self, text):
+        """更新状态提示（无歌词时显示）。"""
+        self.status_text = text
+        self.update()
+
+    def set_locked(self, locked):
+        """锁定/解锁：锁定后鼠标穿透，不影响游戏操作。"""
+        self.config["locked"] = locked
+        win32.make_click_through(int(self.winId()), locked)
+        self.update()
+
+    # ---- 滚动动画 ----
+    def _on_anim(self, v):
+        self._scroll_offset = float(v)
+        self.update()
+
+    def get_scroll(self):
+        return self._scroll_offset
+
+    def set_scroll(self, v):
+        self._scroll_offset = v
+
+    scrollOffset = Property(float, get_scroll, set_scroll)
+
+    # ---- 窗口事件 ----
+    def showEvent(self, e):
+        """显示时恢复穿透状态并置顶。"""
+        super().showEvent(e)
+        hwnd = int(self.winId())
+        win32.make_click_through(hwnd, self.config["locked"])
+        win32.keep_topmost(hwnd)
+
+    def _on_grip(self, pos):
+        """判断是否点在右下角缩放热区。"""
+        return pos.x() >= self.width() - 22 and pos.y() >= self.height() - 22
+
+    def mousePressEvent(self, e):
+        """解锁状态下：右下角开始缩放，其余区域开始拖动。"""
+        if self.config["locked"] or e.button() != Qt.MouseButton.LeftButton:
+            return
+        pos = e.position().toPoint()
+        if self._on_grip(pos):
+            self._resizing = True
+            self._resize_start = (e.globalPosition().toPoint(), self.width(), self.height())
+            return
+        self._drag_pos = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, e):
+        """处理缩放 / 拖动 / 光标形状。"""
+        if self.config["locked"]:
+            return
+        if self._resizing and self._resize_start:
+            gp, sw, sh = self._resize_start
+            cur = e.globalPosition().toPoint()
+            nw = max(240, sw + (cur.x() - gp.x()))
+            nh = max(120, sh + (cur.y() - gp.y()))
+            self.setFixedWidth(nw)
+            self.setFixedHeight(nh)
+            self.config["width"], self.config["height"] = nw, nh
+            self.update()
+            return
+        if self._drag_pos:
+            p = e.globalPosition().toPoint() - self._drag_pos
+            self.move(p)
+            self.config["x"], self.config["y"] = p.x(), p.y()
+            return
+        pos = e.position().toPoint()
+        self.setCursor(Qt.CursorShape.SizeFDiagCursor
+                       if self._on_grip(pos) else Qt.CursorShape.ArrowCursor)
+
+    def mouseReleaseEvent(self, e):
+        """结束缩放/拖动；缩放结束通知外部刷新设置面板。"""
+        if self._resizing:
+            self._resizing = False
+            self._resize_start = None
+            self.geometry_changed.emit()
+        self._drag_pos = None
+
+    def mouseDoubleClickEvent(self, e):
+        """双击面板重新锁定。"""
+        if not self.config["locked"]:
+            self.set_locked(True)
+
+    # ---- 绘制 ----
+    def paintEvent(self, _):
+        """绘制：半透明圆角背景 + 标题抬头 + 居中歌词列 + 当前句翻译。"""
+        c = self.config
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        w, h = self.width(), self.height()
+
+        # 1) 背景：圆角矩形，按 bg_opacity 半透明
+        bg_alpha = int(c["bg_opacity"] * 255)
+        if bg_alpha > 0:
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(0, 0, w, h), 16, 16)
+            bg = QColor(c["bg_color"])
+            bg.setAlpha(bg_alpha)
+            p.fillPath(path, bg)
+
+        pad = 24
+        # 文字对齐方式
+        align = {"left": Qt.AlignmentFlag.AlignLeft,
+                 "center": Qt.AlignmentFlag.AlignHCenter,
+                 "right": Qt.AlignmentFlag.AlignRight}.get(
+                     c["align"], Qt.AlignmentFlag.AlignHCenter)
+        tw = w - pad * 2
+
+        # 2) 抬头：歌名（粗）+ 歌手（淡）
+        title_font = self._font(self._title_size(), True)
+        artist_font = self._font(self._artist_size())
+        title_h = QFontMetrics(title_font).height()
+        artist_h = QFontMetrics(artist_font).height()
+        p.setFont(title_font)
+        p.setPen(QColor(255, 255, 255, 235))
+        p.drawText(QRectF(pad, 12, tw, title_h),
+                   align | Qt.AlignmentFlag.AlignVCenter, self.song_title or "未在播放")
+        p.setFont(artist_font)
+        p.setPen(QColor(255, 255, 255, 140))
+        p.drawText(QRectF(pad, 12 + title_h + 2, tw, artist_h),
+                   align | Qt.AlignmentFlag.AlignVCenter, self.song_artist or "")
+        header_bottom = 12 + title_h + 2 + artist_h + 12
+
+        line_font = self._font(c["font_size"])
+        line_h = QFontMetrics(line_font).height()
+        slot = line_h + int(line_h * 0.55)
+        focus = (c["line_count"] - 1) // 2
+        after = c["line_count"] - 1 - focus
+        offset_px = self._scroll_offset * slot
+        # 当前句固定在中间焦点行，上方为已唱、下方为待唱
+        current_y = header_bottom + focus * slot + offset_px
+
+        rows = self._rows(focus, after)
+        if not rows:
+            p.setFont(line_font)
+            p.setPen(QColor(255, 255, 255, 120))
+            p.drawText(QRectF(pad, current_y, tw, line_h),
+                       align | Qt.AlignmentFlag.AlignVCenter,
+                       self.status_text or "♪ 纯音乐 / 等待歌词 ♪")
+            self._draw_grip(p, w, h, pad)
+            p.end()
+            return
+
+        base = QColor(c["text_color"])
+        accent = QColor(c["highlight_color"])
+        projection = c.get("display_mode", "flat") == "projection"
+        s = min(1.0, max(0.0, c.get("depth", 70) / 100)) if projection else 0.0
+        # 3) 歌词列：遍历窗口行，按相对偏移定位
+        if projection:
+            # 立体投影：整列做透视变换（上远下近、略向左偏航）
+            p.save()
+            p.setTransform(self._projection_transform(w, h, header_bottom))
+            self._draw_projection_glow(p, w, h, current_y, line_h, accent, s)
+        for rel, line, is_current in rows:
+            y = current_y + rel * slot
+            if y + line_h < header_bottom - slot or y > h:
+                continue  # 超出可视区域，跳过
+            if is_current:
+                # 当前句：投影模式下再放大一点，像离观众更近
+                size = c["font_size"] + max(0, int(3 * s)) if projection else c["font_size"]
+                font = self._font(size, True)
+                col, alpha = accent, 255
+            else:
+                font = line_font
+                col = base
+                if projection:
+                    # 越往上的“过去句”淡出更快，强化向远处收拢的纵深感
+                    alpha = max(55, int(235 - abs(rel) * (34 if rel >= 0 else 48)))
+                else:
+                    alpha = max(60, 235 - abs(rel) * 38)
+            p.setFont(font)
+            if projection:
+                # 立体投影：按距离给多层错位深阴影，文字像“浮”在投影幕上
+                d = (1.0 + 3.6 * s) * max(0.4, 1 - abs(rel) * 0.08)
+                p.setPen(QColor(0, 0, 0, 145))
+                p.drawText(QRectF(pad + d, y + d, tw, line_h),
+                           align | Qt.AlignmentFlag.AlignVCenter, line)
+                p.setPen(QColor(0, 0, 0, 80))
+                p.drawText(QRectF(pad + d * 0.42, y + d * 0.42, tw, line_h),
+                           align | Qt.AlignmentFlag.AlignVCenter, line)
+            else:
+                # 柔和描影，保证在复杂游戏画面上也清晰
+                p.setPen(QColor(0, 0, 0, 150))
+                p.drawText(QRectF(pad + 1.5, y + 1.5, tw, line_h),
+                           align | Qt.AlignmentFlag.AlignVCenter, line)
+            if is_current and projection and s > 0:
+                # 当前句：八向黑色描边（参考图那种立体字效果）+ 强调色辉光
+                p.setPen(QColor(0, 0, 0, 150))
+                for dx, dy in ((-1.5, 0), (1.5, 0), (0, -1.5), (0, 1.5),
+                               (-1, -1), (1, 1), (-1, 1), (1, -1)):
+                    p.drawText(QRectF(pad + dx, y + dy, tw, line_h),
+                               align | Qt.AlignmentFlag.AlignVCenter, line)
+                halo = QColor(accent)
+                halo.setAlpha(int(46 * s))
+                p.setPen(halo)
+                for dx, dy in ((-2.5, 0), (2.5, 0), (0, -2.5), (0, 2.5)):
+                    p.drawText(QRectF(pad + dx, y + dy, tw, line_h),
+                               align | Qt.AlignmentFlag.AlignVCenter, line)
+            draw = QColor(col)
+            draw.setAlpha(alpha)
+            p.setPen(draw)
+            p.drawText(QRectF(pad, y, tw, line_h),
+                       align | Qt.AlignmentFlag.AlignVCenter, line)
+            # 当前句下方：显示中文翻译（小字）
+            if is_current and c["translate_enabled"]:
+                zh = self.translations.get(line)
+                if zh:
+                    p.setFont(self._font(max(10, int(c["font_size"] * 0.5))))
+                    p.setPen(QColor(255, 255, 255, 175))
+                    p.drawText(QRectF(pad, y + line_h, tw, slot - line_h),
+                               align | Qt.AlignmentFlag.AlignVCenter, zh)
+        if projection:
+            p.restore()
+        self._draw_grip(p, w, h, pad)
+        p.end()
+
+    def _projection_quad(self, w, h, top):
+        """计算投影四边形：上窄下宽、整体略向左收（带一点偏航感）。
+
+        返回 (源矩形, 目标梯形, 强度) 或 None；强度 0 时视为平面。
+        """
+        s = min(1.0, max(0.0, self.config.get("depth", 70) / 100))
+        bottom = h - 4
+        if s <= 0.01 or bottom - top < 40:
+            return None
+        src = QPolygonF([QPointF(0, top), QPointF(w, top),
+                         QPointF(w, bottom), QPointF(0, bottom)])
+        tl = w * 0.015 * s         # 顶部左边略靠左
+        tr = w * (1 - 0.21 * s)    # 顶部右边大幅收窄 -> 远处变小
+        bl = w * 0.075 * s         # 底部左边稍靠右 -> 左边缘向下斜（偏航感）
+        br = w * (1 - 0.02 * s)
+        drop = (bottom - top) * 0.10 * s  # 顶部下移，制造纵深远近
+        dst = QPolygonF([QPointF(tl, top + drop), QPointF(tr, top + drop),
+                         QPointF(br, bottom), QPointF(bl, bottom)])
+        return src, dst, s
+
+    def _projection_transform(self, w, h, top):
+        """把歌词区域映射到透视梯形，模拟向后倾斜的投影平面。"""
+        quad = self._projection_quad(w, h, top)
+        if quad is None:
+            return QTransform()
+        src, dst, _ = quad
+        t = QTransform()
+        return t if QTransform.quadToQuad(src, dst, t) else QTransform()
+
+    def _draw_projection_glow(self, p, w, h, current_y, line_h, accent, s):
+        """当前句后方一层很淡的光晕（暗示上方有“光源”照下来）。"""
+        if s <= 0:
+            return
+        cy = current_y + line_h / 2
+        grad = QRadialGradient(QPointF(w / 2, cy), max(w * 0.30, 100))
+        inner = QColor(accent)
+        inner.setAlpha(int(24 * s))
+        mid = QColor(accent)
+        mid.setAlpha(int(7 * s))
+        outer = QColor(accent)
+        outer.setAlpha(0)
+        grad.setColorAt(0.0, inner)
+        grad.setColorAt(0.55, mid)
+        grad.setColorAt(1.0, outer)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad)
+        p.drawEllipse(QRectF(w * 0.12, cy - line_h * 1.1, w * 0.76, line_h * 2.2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+    def _draw_grip(self, p, w, h, pad):
+        """解锁状态下在右下角画缩放提示（斜线）。"""
+        if self.config["locked"]:
+            return
+        p.setPen(QColor(255, 255, 255, 120))
+        for i in range(3):
+            d = 5 + i * 5
+            p.drawLine(w - 10 - d, h - 10, w - 10, h - 10 - d)

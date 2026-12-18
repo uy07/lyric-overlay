@@ -1,0 +1,16 @@
+# 本地数据与构建产物（不要提交）
+lyrics/
+dist/
+build/
+*.spec
+*.tmp
+/*.exe
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 编辑器/系统
+.vscode/
+.idea/
+Thumbs.db
