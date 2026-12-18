@@ -24,7 +24,7 @@ from .overlay import LyricOverlay
 from .settings_dialog import SettingsDialog
 from .translate import TranslateThread
 
-BUILD_TAG = "2026-12-18c"  # 构建标识：显示在托盘提示与菜单底部，便于确认版本
+BUILD_TAG = "2026-12-18d"  # 构建标识：显示在托盘提示与菜单底部，便于确认版本
 
 _ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 

@@ -32,6 +32,19 @@ STATIC_TITLES = {
 
 # 歌词清洗用正则（制作名单词表在 lyric_source.is_credit_line 中维护）
 _CJK_GAP_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")  # OCR 在中文字之间插入的空格
+# 窗口标题若形如“桌面歌词 - 酷狗音乐”“歌词窗口”等，只是窗口名称而非歌词内容
+_TITLE_LABEL_RE = re.compile(r"^\s*(桌面歌词|歌词窗口|歌词)\s*(?:[-–—|｜·:：].*)?$")
+_PLAYER_HINT_RE = re.compile(r"酷狗|QQ音乐|网易云|播放器", re.I)
+
+
+def _is_static_title(title: str) -> bool:
+    """判断窗口标题是否只是固定的窗口名称（如“桌面歌词 - 酷狗音乐”），而非歌词文本。"""
+    t = (title or "").strip()
+    if not t or t in STATIC_TITLES:
+        return True
+    if _TITLE_LABEL_RE.match(t):
+        return True
+    return "歌词" in t and bool(_PLAYER_HINT_RE.search(t))
 
 
 def _norm(s: str) -> str:
@@ -435,8 +448,8 @@ class CaptureThread(QThread):
             self._emit_status(f"{active.name} 正在播放，但未找到桌面歌词窗口 —— 请在播放器中开启「桌面歌词」")
             return
 
-        # 2) 廉价路径：歌词直接写在窗口标题里
-        if active.lyric_title and active.lyric_title not in STATIC_TITLES:
+        # 2) 廉价路径：歌词直接写在窗口标题里（窗口名称类标题除外）
+        if active.lyric_title and not _is_static_title(active.lyric_title):
             pairs = [(ln.strip(), 0.0, 0.0, 0.0) for ln in active.lyric_title.splitlines()
                      if ln.strip()]
             self._emit_lyrics(*self._window(self._clean_pairs(pairs)))
