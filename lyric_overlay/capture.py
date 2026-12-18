@@ -16,13 +16,6 @@ from PySide6.QtCore import QThread, Signal
 from . import win32
 from .lyric_source import is_credit_line
 
-# 支持的播放器进程 -> 显示名
-PLAYERS = {
-    "qqmusic.exe": "QQ音乐",
-    "cloudmusic.exe": "网易云音乐",
-    "kugou.exe": "酷狗音乐",
-}
-
 # 播放器里与歌词无关的固定窗口标题，命中则不当作歌词文本
 STATIC_TITLES = {
     "", "桌面歌词", "QQ音乐", "网易云音乐", "酷狗音乐", "TXMenuWindow",
@@ -45,6 +38,14 @@ def _is_static_title(title: str) -> bool:
     if _TITLE_LABEL_RE.match(t):
         return True
     return "歌词" in t and bool(_PLAYER_HINT_RE.search(t))
+
+
+def _title_lyrics(title: str) -> str | None:
+    """旧式播放器会直接把当前歌词写在窗口标题里：标题不是窗口名时返回歌词文本。"""
+    t = (title or "").strip()
+    if not t or _is_static_title(t):
+        return None
+    return t
 
 
 def _norm(s: str) -> str:
@@ -72,8 +73,91 @@ class PlayerWindows:
         self.lyric_title = ""   # 歌词窗口标题（旧版播放器可能直接放歌词）
 
 
-def _find_player_windows() -> list[PlayerWindows]:
-    """扫描系统窗口，找出正在运行的播放器及其桌面歌词窗口。"""
+# ---- 各播放器独立的采集策略 ----
+# 三个模式各用一套策略（窗口识别、歌曲信息、歌词来源互不影响），
+# 后续针对某个播放器的优化只改对应策略类，不会波及其他播放器。
+# 注意：KugouStrategy 包含“酷狗歌词窗标题固定为『桌面歌词 - 酷狗音乐』，
+# 不能当歌词显示”的判定（见 lyric_from_title）。
+
+class PlayerStrategy:
+    """单个播放器的歌词采集策略基类。"""
+    proc = ""
+    name = ""
+
+    def pick_song_title(self, cls, title, vis, w, h):
+        """从窗口特征提取歌曲信息（"歌名 - 歌手"），不是则返回 None。"""
+        return None
+
+    def is_lyric_window(self, cls, title, ex, vis, on_screen, w, h) -> bool:
+        """判断窗口是否为该播放器的桌面歌词窗口。"""
+        return False
+
+    def lyric_from_title(self, title):
+        """窗口标题里直接是歌词时返回歌词文本；返回 None 走 OCR 截图识别。"""
+        return None
+
+
+class QQMusicStrategy(PlayerStrategy):
+    proc, name = "qqmusic.exe", "QQ音乐"
+
+    def pick_song_title(self, cls, title, vis, w, h):
+        if cls == "QQMusic_Daemon_Wnd" and title.strip():
+            return title
+        return None
+
+    def is_lyric_window(self, cls, title, ex, vis, on_screen, w, h):
+        return (vis and on_screen and cls == "TXGuiFoundation"
+                and bool(ex & win32.WS_EX_LAYERED) and 200 < w and 40 < h < 400)
+
+    def lyric_from_title(self, title):
+        return _title_lyrics(title)
+
+
+class KugouStrategy(PlayerStrategy):
+    proc, name = "kugou.exe", "酷狗音乐"
+
+    def pick_song_title(self, cls, title, vis, w, h):
+        if vis and not _is_static_title(title) and w > 400 and h > 300:
+            return title
+        return None
+
+    def is_lyric_window(self, cls, title, ex, vis, on_screen, w, h):
+        return (vis and on_screen and cls == "kugou_ui"
+                and bool(ex & win32.WS_EX_LAYERED) and 40 < h < 400 and w > 150)
+
+    def lyric_from_title(self, title):
+        # 酷狗桌面歌词窗标题固定为“桌面歌词 - 酷狗音乐”，不是歌词；
+        # 真正歌词由截图 + OCR 识别
+        return _title_lyrics(title)
+
+
+class CloudMusicStrategy(PlayerStrategy):
+    proc, name = "cloudmusic.exe", "网易云音乐"
+
+    def pick_song_title(self, cls, title, vis, w, h):
+        if cls == "OrpheusBrowserHost" and title.strip() and not _is_static_title(title):
+            return title
+        return None
+
+    def is_lyric_window(self, cls, title, ex, vis, on_screen, w, h):
+        return (vis and on_screen and bool(ex & win32.WS_EX_LAYERED)
+                and 40 < h < 400 and w > 150)
+
+    def lyric_from_title(self, title):
+        return _title_lyrics(title)
+
+
+# 播放器模式取值 -> (进程名, 显示名)；设置项 player_mode 为 "auto" 时自动识别
+STRATEGIES = {s.proc: s for s in (QQMusicStrategy(), KugouStrategy(), CloudMusicStrategy())}
+PLAYER_MODES = {s.proc.rsplit(".", 1)[0]: (s.proc, s.name) for s in STRATEGIES.values()}
+
+
+def _find_player_windows(mode="auto") -> list[PlayerWindows]:
+    """扫描系统窗口，找出播放器及其桌面歌词窗口。
+
+    mode 为 "auto" 时检测全部播放器；否则只检测指定播放器（qqmusic/kugou/cloudmusic）。
+    """
+    procs = [PLAYER_MODES[mode][0]] if mode in PLAYER_MODES else list(STRATEGIES)
     # 按 PID 归组，便于一次拿到同一进程的所有窗口
     by_pid: dict[int, list[int]] = {}
     for hwnd in win32.enum_windows():
@@ -84,10 +168,11 @@ def _find_player_windows() -> list[PlayerWindows]:
     players = []
     for pid, hwnds in by_pid.items():
         proc = win32.process_name(pid)
-        if proc not in PLAYERS:
+        if proc not in procs:
             continue
+        strategy = STRATEGIES[proc]
         pw = PlayerWindows()
-        pw.name, pw.proc = PLAYERS[proc], proc
+        pw.name, pw.proc = strategy.name, proc
         candidates = []  # 疑似桌面歌词窗口 (hwnd, title)
         for hwnd in hwnds:
             cls = win32.window_class(hwnd)
@@ -97,27 +182,12 @@ def _find_player_windows() -> list[PlayerWindows]:
             l, t, r, b = win32.window_rect(hwnd)
             w, h = r - l, b - t
             on_screen = l > -10000 and t > -10000
-
-            # 各播放器的窗口特征：主窗口标题取歌名，分层小窗当歌词窗
-            if proc == "qqmusic.exe":
-                if cls == "QQMusic_Daemon_Wnd" and title.strip():
-                    pw.song_title = title
-                if (vis and on_screen and cls == "TXGuiFoundation"
-                        and ex & win32.WS_EX_LAYERED
-                        and 200 < w and 40 < h < 400):
-                    candidates.append((hwnd, title))
-            elif proc == "cloudmusic.exe":
-                if cls == "OrpheusBrowserHost" and title not in STATIC_TITLES:
-                    pw.song_title = title
-                if vis and on_screen and ex & win32.WS_EX_LAYERED and 40 < h < 400 and w > 150:
-                    candidates.append((hwnd, title))
-            elif proc == "kugou.exe":
-                if (vis and on_screen and cls == "kugou_ui"
-                        and ex & win32.WS_EX_LAYERED and 40 < h < 400 and w > 150):
-                    candidates.append((hwnd, title))
-                elif (not pw.song_title and vis and title not in STATIC_TITLES
-                      and w > 400 and h > 300):
-                    pw.song_title = title
+            if not pw.song_title:
+                st = strategy.pick_song_title(cls, title, vis, w, h)
+                if st:
+                    pw.song_title = st
+            if strategy.is_lyric_window(cls, title, ex, vis, on_screen, w, h):
+                candidates.append((hwnd, title))
         if candidates:
             pw.lyric_hwnd, pw.lyric_title = candidates[0]
         if pw.song_title or pw.lyric_hwnd:
@@ -324,6 +394,7 @@ class CaptureThread(QThread):
         self._song_at = 0.0         # 切歌时刻，用于前 6 秒过滤片头
         self._ocr = None
         self._ocr_failed = False
+        self._mode = None           # 上次轮询使用的播放器模式（切换时重置状态）
 
     def run(self):
         # MTA 模式：WinRT OCR 要求
@@ -425,9 +496,21 @@ class CaptureThread(QThread):
 
     def _poll(self):
         """一次检测周期：找播放器 -> 读歌名 -> 读歌词（标题或 OCR）。"""
-        players = _find_player_windows()
+        mode = str(self._cfg.get("player_mode", "auto"))
+        if mode != self._mode:
+            # 切换播放器模式：清空上次状态，按新模式重新识别
+            self._mode = mode
+            self._last_song = None
+            self._last_lyric = None
+            self._last_capture = None
+            self._pending_pairs = None
+            self._pending_texts = None
+        players = _find_player_windows(mode)
         if not players:
-            self._emit_status("未检测到音乐播放器（网易云 / QQ音乐 / 酷狗）")
+            if mode in PLAYER_MODES:
+                self._emit_status(f"未检测到{PLAYER_MODES[mode][1]}（请先打开并播放）")
+            else:
+                self._emit_status("未检测到音乐播放器（网易云 / QQ音乐 / 酷狗）")
             return
         # 优先选择有桌面歌词窗口的播放器
         active = next((p for p in players if p.lyric_hwnd), players[0])
@@ -448,9 +531,11 @@ class CaptureThread(QThread):
             self._emit_status(f"{active.name} 正在播放，但未找到桌面歌词窗口 —— 请在播放器中开启「桌面歌词」")
             return
 
-        # 2) 廉价路径：歌词直接写在窗口标题里（窗口名称类标题除外）
-        if active.lyric_title and not _is_static_title(active.lyric_title):
-            pairs = [(ln.strip(), 0.0, 0.0, 0.0) for ln in active.lyric_title.splitlines()
+        # 2) 廉价路径：播放器策略判定窗口标题本身就是歌词（窗口名类标题不会当成歌词）
+        strategy = STRATEGIES.get(active.proc)
+        title_lyrics = strategy.lyric_from_title(active.lyric_title) if strategy else None
+        if title_lyrics:
+            pairs = [(ln.strip(), 0.0, 0.0, 0.0) for ln in title_lyrics.splitlines()
                      if ln.strip()]
             self._emit_lyrics(*self._window(self._clean_pairs(pairs)))
             self._emit_status("")

@@ -237,11 +237,27 @@ class SettingsDialog(QDialog):
         return look
 
     def _build_behavior(self):
-        """构建“行为”分组：锁定、翻译、联网整首歌词。"""
+        """构建“行为”分组：播放器模式、锁定、翻译、联网整首歌词。"""
         c = self.config
         behavior = QGroupBox("行为")
         bform = QFormLayout(behavior)
         bform.setVerticalSpacing(10)
+
+        # 播放器模式：三个播放器各自独立的歌词采集策略，互不影响
+        self.player_mode = QComboBox()
+        self.player_mode.addItem("自动识别（默认）", "auto")
+        self.player_mode.addItem("QQ音乐", "qqmusic")
+        self.player_mode.addItem("酷狗音乐", "kugou")
+        self.player_mode.addItem("网易云音乐", "cloudmusic")
+        self.player_mode.setCurrentIndex(
+            {"auto": 0, "qqmusic": 1, "kugou": 2, "cloudmusic": 3}.get(
+                c.get("player_mode", "auto"), 0))
+        self.player_mode.setToolTip(
+            "三种播放器各用一套独立的歌词采集策略（窗口识别、歌曲信息、歌词来源各不相同）。\n"
+            "自动识别：按正在运行的播放器自动选择；\n"
+            "也可手动指定某一播放器，同时开着多个播放器或遇到误判时更稳。")
+        bform.addRow("播放器模式", self.player_mode)
+
         self.locked = QCheckBox("锁定（鼠标穿透，不影响游戏操作；双击悬浮窗也可锁定）")
         self.locked.setChecked(c["locked"])
         bform.addRow(self.locked)
@@ -354,6 +370,7 @@ class SettingsDialog(QDialog):
         self.mode.currentIndexChanged.connect(self._live)
         self.align.currentIndexChanged.connect(self._live)
         self.pick.currentIndexChanged.connect(self._live)
+        self.player_mode.currentIndexChanged.connect(self._live)
         self.locked.stateChanged.connect(lambda _: self._live())
         self.translate.stateChanged.connect(lambda _: self._live())
         self.online.stateChanged.connect(lambda _: self._live())
@@ -392,6 +409,7 @@ class SettingsDialog(QDialog):
         c["bg_color"] = self.bg_color.name()
         c["locked"] = self.locked.isChecked()
         c["translate_enabled"] = self.translate.isChecked()
+        c["player_mode"] = self.player_mode.currentData()
         c["online_lyrics"] = self.online.isChecked()
         c["current_line_pick"] = self.pick.currentData()
         c["sync_offset"] = round(self.offset.value(), 1)
@@ -416,7 +434,7 @@ class SettingsDialog(QDialog):
         widgets = (self.mode, self.depth, self.opacity, self.bg, self.font_size,
                    self.panel_width, self.panel_height, self.lines, self.align,
                    self.locked, self.translate, self.online, self.pick, self.offset,
-                   self.clip_enabled)
+                   self.clip_enabled, self.player_mode)
         for w in widgets:
             w.blockSignals(True)
         self.mode.setCurrentIndex(0 if c.get("display_mode", "flat") == "flat" else 1)
@@ -430,6 +448,9 @@ class SettingsDialog(QDialog):
         self.align.setCurrentIndex({"left": 0, "center": 1, "right": 2}.get(c["align"], 1))
         self.locked.setChecked(c["locked"])
         self.translate.setChecked(c["translate_enabled"])
+        self.player_mode.setCurrentIndex(
+            {"auto": 0, "qqmusic": 1, "kugou": 2, "cloudmusic": 3}.get(
+                c.get("player_mode", "auto"), 0))
         self.online.setChecked(c.get("online_lyrics", True))
         self.pick.setCurrentIndex(
             {"auto": 0, "first": 1, "last": 2}.get(c.get("current_line_pick", "auto"), 0))

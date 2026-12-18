@@ -23,6 +23,7 @@ DEFAULTS = {
     "display_mode": "flat",   # 显示方式：flat=平面；projection=立体投影
     "depth": 70,              # 立体强度（仅立体投影模式，0-100）
     "translate_enabled": True,  # 英/日歌词中文翻译
+    "player_mode": "auto",    # 播放器模式：auto=自动识别 / qqmusic / kugou / cloudmusic
     "online_lyrics": True,    # 是否联网加载整首歌词（居中显示上下句）
     "current_line_pick": "auto",  # 双行桌面歌词中当前句的位置：auto/first/last
     "sync_offset": 0.0,       # 歌词同步偏移（秒）：正=提前切句
