@@ -4,6 +4,7 @@
 解析为 (毫秒时间, 文本) 列表并过滤制作名单等非歌词行。任何一步失败都
 静默返回空列表，由上层（悬浮窗）自动回退到滚动历史模式。
 """
+import difflib
 import html
 import json
 import queue
@@ -50,8 +51,9 @@ _KANA_RE = re.compile(r"[\u3040-\u30ff]")
 _HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
 _HAN_RE = re.compile(r"[\u4e00-\u9fff]")
-# 复制歌词首行“歌名 - 歌手”
-_HEADER_SPLIT_RE = re.compile(r"\s+[-–—]\s+")
+# 复制歌词首行“歌名 - 歌手”（无空格写法仅用于结合当前歌曲信息校验）
+_HEADER_SPLIT_RE = re.compile(r"\s+[-–—－]\s+")
+_TIGHT_SPLIT_RE = re.compile(r"\s*[-–—－]\s*")
 # 歌名/歌手里的括号附注，如“Memento (纯音乐)”
 _PAREN_NOTE_RE = re.compile(r"[（(\[].*?[)\]）]")
 # 已成功取到的歌词缓存：(歌名, 歌手) -> [(毫秒, 文本)]
@@ -185,50 +187,141 @@ def entry_trans(entry) -> str:
     return ""
 
 
-def parse_song_header(text: str):
+def _clean_name(name: str) -> str:
+    """归一化歌名/歌手用于比对：去括号附注、空白并转小写。"""
+    return _NORM_RE.sub("", _PAREN_NOTE_RE.sub("", name or "")).lower()
+
+
+def _name_hit(a: str, b: str) -> int:
+    """两个名称的匹配程度：0 不匹配，2 相同，1 包含或高度相似。"""
+    ca, cb = _clean_name(a), _clean_name(b)
+    if not ca or not cb:
+        return 0
+    if ca == cb:
+        return 2
+    if min(len(ca), len(cb)) >= 4 and (ca in cb or cb in ca):
+        return 1
+    if min(len(ca), len(cb)) >= 4 and difflib.SequenceMatcher(None, ca, cb).ratio() >= 0.8:
+        return 1
+    return 0
+
+
+def _hints_are_dirty(title: str, artist: str) -> bool:
+    """当前歌名/歌手是否混入了酷狗滚动标题残留，不能用来校验首行顺序。"""
+    if any(b in title or b in artist for b in ("酷狗音乐", "QQ音乐", "网易云音乐")):
+        return True
+    return bool(re.search(r"[-–—]\s*$", artist) or re.search(r"[-–—]\s*$", title))
+
+
+def _split_header_candidates(line: str, allow_tight: bool):
+    """把首行按分隔符拆成可能的 (歌名, 歌手) 候选（不同切分位置都保留）。"""
+    cands = []
+    for m in _HEADER_SPLIT_RE.finditer(line):
+        title, artist = line[:m.start()].strip(), line[m.end():].strip()
+        if title and artist:
+            cands.append((title, artist))
+    if not cands and allow_tight:
+        for m in _TIGHT_SPLIT_RE.finditer(line):
+            title, artist = line[:m.start()].strip(), line[m.end():].strip()
+            if title and artist:
+                cands.append((title, artist))
+    return cands
+
+
+def parse_song_header(text: str, known_title: str = "", known_artist: str = ""):
     """从复制来的歌词首行提取 (歌名, 歌手)。
 
-    播放器「复制歌词」的首行通常是“歌名 - 歌手”（如“Memento - nonoc (ノノック)”）。
-    找不到可拆分的首行时返回 None。
+    酷狗等播放器「复制歌词」的首行是横幅，但顺序不固定：有的为“歌名 - 歌手”，
+    有的为“歌手 - 歌名”（如“Memento - nonoc (ノノック)”“en - 逾矩”）。
+    只检查第一个有效行；传入当前歌曲的歌名/歌手后，用它们判断首行顺序并在
+    两种顺序间选择匹配的一种，对不上则视为普通歌词行返回 None，避免误判。
     """
+    known_title = (known_title or "").strip()
+    known_artist = (known_artist or "").strip()
+    have_hints = bool(known_title or known_artist) and not _hints_are_dirty(
+        known_title, known_artist)
     for raw in (text or "").splitlines():
+        raw = raw.lstrip("\ufeff")
         line = _TAG_RE.sub("", raw).strip()
-        if not line or is_noise_line(line):
+        if not line:
             continue
+        # 第一个有效行带时间戳或是署名/版权行：不是首行横幅
+        if _TIME_RE.search(raw) or is_noise_line(line):
+            return None
         if len(line) > 80:
             return None
-        parts = _HEADER_SPLIT_RE.split(line, maxsplit=1)
-        if len(parts) == 2:
-            title, artist = parts[0].strip(), parts[1].strip()
-            if title and artist:
+        cands = _split_header_candidates(line, allow_tight=have_hints)
+        if not cands:
+            return None
+        if not have_hints:
+            title, artist = cands[0]
+            if len(title) <= 50 and len(artist) <= 50:
                 return title, artist
+            return None
+        best = None  # ((得分, 是否原顺序, 候选序号), 歌名, 歌手)
+        for idx, (title, artist) in enumerate(cands):
+            if len(title) > 50 or len(artist) > 50:
+                continue
+            for swapped in (False, True):
+                ct, ca = (artist, title) if swapped else (title, artist)
+                th = _name_hit(ct, known_title) if known_title else 0
+                ah = _name_hit(ca, known_artist) if known_artist else 0
+                total = th + ah
+                if total <= 0:
+                    continue
+                key = (total, 0 if swapped else 1, -idx)
+                if best is None or key > best[0]:
+                    best = (key, ct, ca)
+        if best is not None:
+            return best[1], best[2]
         return None
     return None
 
 
+def _name_keys(name: str) -> set[str]:
+    """歌名/歌手用于识别横幅的归一化形式（含去括号附注的基础名）。"""
+    out = set()
+    if not name:
+        return out
+    for part in (name, _PAREN_NOTE_RE.sub("", name)):
+        key = _norm(part)
+        if key:
+            out.add(key)
+    return out
+
+
 def _is_header_line(line: str, title: str, artist: str) -> bool:
-    """是否为“歌名/歌名-歌手”横幅行（入库或解析时需剔除）。"""
-    nt, na = _norm(title), _norm(artist)
+    """是否为“歌名/歌名-歌手/歌手-歌名”横幅行（入库或解析时需剔除）。"""
+    nt = _name_keys(title)
     if not nt:
         return False
     n = _norm(line)
     if not n:
         return True
-    titles = {nt}
-    base = _norm(_PAREN_NOTE_RE.sub("", title or ""))
-    if base:
-        titles.add(base)
-    if n in titles or (na and n in {t + na for t in titles}):
-        return True
-    if na:
-        for t in titles:
-            for sep in ("-", "–", "—"):
-                if not n.startswith(t + sep):
-                    continue
-                rest = n[len(t) + 1:]
-                # “歌名 - 歌手（附注）”这类横幅：副标题带括号补充信息时也算
-                if not rest or rest.startswith(na) or na.startswith(rest):
-                    return True
+    plain = _norm(_PAREN_NOTE_RE.sub("", line or ""))
+    na = _name_keys(artist)
+    for text in {n, plain}:
+        if text in nt:
+            return True
+        if not na:
+            continue
+        if any(text == t + a or text == a + t for t in nt for a in na):
+            return True
+        for sep in ("-", "–", "—"):
+            for t in nt:
+                if text.startswith(t + sep):
+                    rest = text[len(t) + 1:]
+                    if not rest or any(
+                            rest == a or rest.startswith(a) or a.startswith(rest)
+                            for a in na):
+                        return True
+            for a in na:
+                if text.startswith(a + sep):
+                    rest = text[len(a) + 1:]
+                    if rest and any(
+                            rest == t or rest.startswith(t) or t.startswith(rest)
+                            for t in nt):
+                        return True
     return False
 
 

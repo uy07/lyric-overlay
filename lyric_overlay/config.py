@@ -26,7 +26,7 @@ DEFAULTS = {
     "player_mode": "auto",    # 播放器模式：auto=自动识别 / qqmusic / kugou / cloudmusic
     "online_lyrics": True,    # 是否联网加载整首歌词（居中显示上下句）
     "current_line_pick": "auto",  # 双行桌面歌词中当前句的位置：auto/first/last
-    "sync_offset": 0.0,       # 歌词同步偏移（秒）：正=提前切句
+    "sync_offset": 0.0,       # 歌词同步偏移（秒）：时间轴正=提前；桌面歌词同步负=延后
     "clipboard_import": True,  # 支持 Ctrl+Alt+K 从剪贴板一键入库
     "locked": True,           # 是否锁定（鼠标穿透）
 }

@@ -116,8 +116,12 @@ class LyricOverlay(QWidget):
         self._sync_pos = None           # 上次同步时的媒体位置，用于发现拖动进度
         self._ocr_at = 0.0              # 最近一次收到 OCR 歌词的时刻
         self._sync_at = 0.0             # 最近一次库歌词换句的时刻
+        self._pending_sync = None       # OCR 同步模式下延后切换：(目标下标, 首次检测时刻)
         self._jump_index = None         # 待确认的大跨度跳句目标
         self._jump_at = 0.0
+        self._last_window = []          # 最近一次 OCR 窗口，供歌词晚到时定位当前句
+        self._last_pick = 0
+        self._last_confident = False
         # ---- 交互状态 ----
         self._drag_pos = None           # 拖动起点
         self._resizing = False          # 是否正在拖拽缩放
@@ -196,8 +200,12 @@ class LyricOverlay(QWidget):
         self._sync_pos = None
         self._ocr_at = 0.0
         self._sync_at = 0.0
+        self._pending_sync = None
         self._jump_index = None
         self._jump_at = 0.0
+        self._last_window = []
+        self._last_pick = 0
+        self._last_confident = False
         self._song_at = time.monotonic()
         self.update()
 
@@ -242,16 +250,23 @@ class LyricOverlay(QWidget):
         self._sync_pos = None
         self._ocr_at = now
         self._sync_at = 0.0
+        self._pending_sync = None
         self._jump_index = None
         self._jump_at = 0.0
         # 歌词在切歌后很快到达：以切歌时刻为歌曲 0 点，OCR 失效也能按时推进
         if self.lyric_times and 0 <= now - self._song_at <= 20:
             self._anchor = (self._song_at, 0, -1)
-        if self.history.lines:
-            if self._ocr_sync:
+        if self._ocr_sync:
+            if self._last_window:
+                self._sync_from_ocr(self._last_window, self._last_pick,
+                                    self._last_confident)
+            elif self.history.lines:
                 self._sync_from_ocr([self.history.lines[-1]])
-            else:
-                self._apply_alignment(self._align(self.history.lines[-1]))
+        elif self._last_window:
+            self._apply_alignment(self._align_window(
+                self._last_window, self._last_pick, self._last_confident))
+        elif self.history.lines:
+            self._apply_alignment(self._align(self.history.lines[-1]))
         self.update()
 
     def set_online_lyrics(self, flag):
@@ -264,6 +279,7 @@ class LyricOverlay(QWidget):
             self.lyric_index = None
             self._anchor = None
             self._ocr_sync = False
+            self._pending_sync = None
             self.update()
         elif self.song_title and not self.lyrics:
             # 开启：若当前有歌且未加载，则请求联网获取
@@ -369,6 +385,52 @@ class LyricOverlay(QWidget):
                 best_score, best_i = score, i
         return best_i
 
+    def _align_window(self, window, pick=0, confident=True):
+        """从 OCR 窗口找能与整首歌词对齐的一行。
+
+        高亮可信时优先看判定行；不可信时优先看首行（窗口首行通常是当前句，
+        如网易云的双行窗口是“原文 + 译文”，翻译行亮度略高会被误判为判定行）。
+        """
+        if not window:
+            return None
+        order = []
+        if confident and 0 <= pick < len(window):
+            order.append(window[pick])
+        order.extend(window)
+        for text in order:
+            if text:
+                idx = self._align(text)
+                if idx is not None:
+                    return idx
+        return None
+
+    def _sync_delay(self):
+        """桌面歌词同步模式下同步偏移的延后秒数（负偏移 = 比高亮晚切换）。"""
+        try:
+            offset = float(self.config.get("sync_offset", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            offset = 0.0
+        return max(0.0, -offset)
+
+    def _apply_pending_sync(self, now=None):
+        """到点后应用 OCR 同步模式下延后的换句。"""
+        pending = self._pending_sync
+        if pending is None:
+            return False
+        index, since = pending
+        now = time.monotonic() if now is None else now
+        if now - since < self._sync_delay():
+            return False
+        self._pending_sync = None
+        if not self.lyrics or index == self.lyric_index:
+            return False
+        self._jump_index = None
+        self._paused = False
+        self._sync_at = now
+        self._set_index(index)
+        self.update()
+        return True
+
     def _reanchor(self, index):
         """以 OCR 观测重设时间轴：观测时刻回推 OCR 滞后，得到该句的真实起点。"""
         if not self.lyric_times:
@@ -402,6 +464,7 @@ class LyricOverlay(QWidget):
             return
         index = max(0, min(int(index), len(self.lyrics) - 1))
         self.lyric_index = index
+        self._pending_sync = None
         self._scroll_to_new()
         self._announce_current()
 
@@ -455,7 +518,12 @@ class LyricOverlay(QWidget):
                 self._reanchor(index)
                 self._set_index(index)
             return
-        # 回退：仅落后一句通常是 OCR 确认延迟；连续多句才视为重播/拖动进度
+        # 回退：仅落后一句通常是 OCR 确认延迟；但若正好是真实换句观测（transition）
+        # 且时间轴只领先一行，说明时间轴整体提前：按观测重锚并把当前句退回。
+        if cur - index == 1 and transition:
+            self._reanchor(index)
+            self._set_index(index)
+            return
         if cur - index < 2:
             return
         if self._back_index != index:
@@ -512,6 +580,7 @@ class LyricOverlay(QWidget):
                 cur_views.append(baked)
             if any(self._ratio(v, window[0]) >= 0.88 for v in cur_views):
                 self._jump_index = None
+                self._pending_sync = None
                 return
 
         incoming = window[pick:] if confident else window
@@ -523,6 +592,7 @@ class LyricOverlay(QWidget):
             return
         if index == cur:
             self._jump_index = None
+            self._pending_sync = None
             return
         # 大跨度跳句（3 行以上）需连续两次识别一致才应用，
         # 避免个别错字偶然匹配到别的段落；高亮可信或拖动进度时立即应用
@@ -532,6 +602,15 @@ class LyricOverlay(QWidget):
                 self._jump_at = now
                 return
         self._jump_index = None
+        # 同步偏移为负时：桌面歌词高亮切到新句后，延后相应秒数再切换，
+        # 用来修正网易云等桌面歌词高亮先于演唱的问题；拖动进度/首次定位不延后
+        if cur is not None and not seek and self._sync_delay() > 0:
+            if self._pending_sync is None or self._pending_sync[0] != index:
+                self._pending_sync = (index, now)
+            elif now - self._pending_sync[1] >= self._sync_delay():
+                self._apply_pending_sync(now)
+            return
+        self._pending_sync = None
         self._paused = False
         self._sync_at = now
         self._set_index(index)
@@ -600,6 +679,8 @@ class LyricOverlay(QWidget):
 
     def _tick(self):
         """每 100ms 按时间轴推进当前句；无真实播放位置时用 OCR 判暂停。"""
+        if self._pending_sync is not None:
+            self._apply_pending_sync()  # 未到点则继续等下一次 tick
         if not self.lyric_times or not self.lyrics:
             return
         now = time.monotonic()
@@ -681,10 +762,14 @@ class LyricOverlay(QWidget):
         if advanced:
             self._scroll_to_new()
         self._ocr_at = time.monotonic()
+        self._last_window = list(window)
+        self._last_pick = pick
+        self._last_confident = bool(confident)
         if self._ocr_sync:
             self._sync_from_ocr(window, pick, confident)
         else:
-            self._apply_alignment(self._align(window[pick]), transition=advanced)
+            self._apply_alignment(
+                self._align_window(window, pick, confident), transition=advanced)
         self.update()
 
     def on_translation(self, original, chinese):

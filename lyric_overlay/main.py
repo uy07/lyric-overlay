@@ -24,7 +24,8 @@ from .overlay import LyricOverlay
 from .settings_dialog import SettingsDialog
 from .translate import TranslateThread
 
-BUILD_TAG = "2026-12-19c"  # 构建标识：显示在托盘提示与菜单底部，便于确认版本
+VERSION = "1.0"  # 正式版本号
+BUILD_TAG = "2026-12-19g"  # 构建标识：显示在托盘提示与菜单底部，便于确认版本
 
 _ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 
@@ -120,7 +121,7 @@ class App:
 
         # ---- 托盘图标与菜单动作 ----
         self.tray = QSystemTrayIcon(make_icon())
-        self.tray.setToolTip(f"歌词投影 · {BUILD_TAG}")
+        self.tray.setToolTip(f"歌词投影 v{VERSION} · {BUILD_TAG}")
         self.act_visible = QAction("显示/隐藏悬浮窗 (Ctrl+Alt+H)")
         self.act_visible.triggered.connect(self.toggle_visible)
         self.act_lock = QAction("锁定/解锁悬浮窗 (Ctrl+Alt+L)")
@@ -158,7 +159,7 @@ class App:
         m.addAction(self.act_quit)
         m.addAction(self.act_kill)
         m.addSeparator()
-        ver = QAction(f"构建 {BUILD_TAG}", m)  # 禁用项，仅用于确认运行的是哪个版本
+        ver = QAction(f"v{VERSION} · 构建 {BUILD_TAG}", m)  # 禁用项，仅用于确认运行的是哪个版本
         ver.setEnabled(False)
         m.addAction(ver)
 

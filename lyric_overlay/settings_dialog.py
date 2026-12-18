@@ -4,7 +4,7 @@
 """
 import os
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
                              QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
@@ -73,6 +73,14 @@ QPushButton#win_min {
 QPushButton#win_min:hover { background: #333a4b; color: #ffffff; }
 QPushButton#win_min:pressed { background: #262b38; }
 """
+
+
+NETEASE_COPY_TIP = "网易云音乐软件内无一键复制功能，可使用 Ctrl+A 全选，然后 Ctrl+C 复制。"
+
+
+def _show_netease_copy_tip(parent=None):
+    """弹窗提示：网易云音乐没有一键复制，需要手动全选复制。"""
+    QMessageBox.information(parent, "网易云音乐复制歌词提示", NETEASE_COPY_TIP)
 
 
 def _read_text_file(path: str) -> str:
@@ -160,6 +168,8 @@ class SettingsDialog(QDialog):
 
         self._wire_live()
         self.set_started(started)
+        if self.config.get("player_mode", "auto") == "cloudmusic":
+            QTimer.singleShot(0, lambda: _show_netease_copy_tip(self))
 
     # ---- 界面构建 ----
     def _build_look(self):
@@ -302,8 +312,11 @@ class SettingsDialog(QDialog):
         self.offset.setSuffix(" 秒")
         self.offset.setValue(float(c.get("sync_offset", 0.0)))
         self.offset.setToolTip(
-            "整首歌词总是偏早或偏晚时微调：正值=提前切句，负值=延后切句。\n"
-            "切句以歌词时间轴为准，建议先调回 0；仍有个别偏差时每次调整 0.1~0.2 秒。")
+            "整首歌词总是偏早或偏晚时微调：\n"
+            "· 在线歌词（LRC 时间轴）：正值=提前切句，负值=延后切句；\n"
+            "· 歌词库/无时间戳歌词（跟随桌面歌词高亮）：负值=比桌面歌词高亮延后切换（修正提前），\n"
+            "  正值只能立即跟随，无法早于桌面歌词高亮。\n"
+            "建议先调回 0；仍有个别偏差时每次调整 0.1~0.2 秒。")
         bform.addRow("同步偏移", self.offset)
         return behavior
 
@@ -340,7 +353,8 @@ class SettingsDialog(QDialog):
         self.clip_enabled.setChecked(c.get("clipboard_import", True))
         self.clip_enabled.setToolTip(
             "在音乐软件中复制歌词后按 Ctrl+Alt+K，会自动用当前歌曲打开入库窗口，\n"
-            "保存到当前播放器对应的歌词库并立即生效。")
+            "保存到当前播放器对应的歌词库并立即生效。\n"
+            "（网易云音乐电脑版没有一键复制：需先在歌词页选中歌词再 Ctrl+C）")
         lay.addWidget(self.clip_enabled)
         self.refresh_library_status()
         return box
@@ -449,6 +463,8 @@ class SettingsDialog(QDialog):
         if mode != self._last_mode:
             self._last_mode = mode
             self.player_mode_changed.emit(mode)
+            if mode == "cloudmusic":
+                QTimer.singleShot(0, lambda: _show_netease_copy_tip(self))
         self.overlay.apply_config()
         self.overlay.set_locked(self.config["locked"])
         self.overlay.set_online_lyrics(self.config["online_lyrics"])
@@ -540,8 +556,9 @@ class LyricLibraryDialog(QDialog):
         top.addStretch(1)
         root.addLayout(top)
         tip = QLabel("点「导入歌词…」会自动读取剪贴板里的歌词（剪贴板没有歌词时改为选择文件），"
-                     "并自动过滤制作名单、署名信息等非歌词行；从剪贴板导入时会按首行（如“歌名 - 歌手”）"
-                     "自动识别歌名/歌手；非中文歌词自带的中文译文会自动与原文配对，只显示主要原文语言"
+                     "并自动过滤制作名单、署名信息等非歌词行；从剪贴板导入时会按首行"
+                     "（“歌名 - 歌手”或“歌手 - 歌名”，自动判断顺序）识别歌名/歌手；"
+                     "非中文歌词自带的中文译文会自动与原文配对，只显示主要原文语言"
                      "（译文不显示，仅用于同步当前句）。"
                      "保存后按「歌名+歌手」自动匹配，命中时优先于联网歌词。支持纯文本或带 [00:12.34] 时间戳的 LRC。")
         tip.setWordWrap(True)
@@ -576,16 +593,17 @@ class LyricLibraryDialog(QDialog):
         right.addLayout(form)
         self.hint = QLabel(
             "提示：导入音乐软件自带的歌词时，当前句同步最准"
-            "（播放器里右键歌词「复制歌词」，再点下方「导入歌词…」即可自动读取并清理，"
-            "或按 Ctrl+Alt+K；右键「保存歌词」得到 .lrc、QQ音乐缓存目录里的 .qrc 也可导入）。")
+            "（QQ音乐/酷狗右键歌词「复制歌词」；网易云电脑版需在歌词页选中歌词后 Ctrl+C；"
+            "再点下方「导入歌词…」自动读取并清理，或按 Ctrl+Alt+K；"
+            "右键「保存歌词」得到 .lrc、QQ音乐缓存目录里的 .qrc 也可导入）。")
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet("color: #8a93a6; font-size: 11px;")
         right.addWidget(self.hint)
         self.ed_raw = QPlainTextEdit()
         self.ed_raw.setPlaceholderText(
             "在此粘贴整首歌词……\n"
-            "获取方法：播放器里右键歌词「复制歌词」，再点下方「导入歌词…」\n"
-            "（自动读取剪贴板并过滤非歌词行），或按 Ctrl+Alt+K。\n"
+            "获取方法：QQ音乐/酷狗右键歌词「复制歌词」；网易云电脑版在歌词页选中歌词后 Ctrl+C；\n"
+            "再点下方「导入歌词…」（自动读取剪贴板并过滤非歌词行），或按 Ctrl+Alt+K。\n"
             "可带 [00:12.34] 时间戳，也可以直接粘贴多行纯文本。")
         right.addWidget(self.ed_raw, 1)
         body.addLayout(right, 1)
@@ -647,6 +665,8 @@ class LyricLibraryDialog(QDialog):
             self._fill_current()
         if clipboard_raw:
             self._load_text(clipboard_raw, "剪贴板")
+        if self.lib_key == "cloudmusic":
+            QTimer.singleShot(0, lambda: _show_netease_copy_tip(self))
 
     def _update_path_label(self):
         """刷新当前编辑库的路径说明。"""
@@ -665,6 +685,8 @@ class LyricLibraryDialog(QDialog):
         self.ed_artist.clear()
         self.ed_raw.clear()
         self._refresh()
+        if key == "cloudmusic":
+            QTimer.singleShot(0, lambda: _show_netease_copy_tip(self))
         self.status.setText(f"已切换到 {PLAYER_LIBRARY_NAMES.get(key, key)} 歌词库。")
 
     def _refresh(self):
@@ -719,7 +741,10 @@ class LyricLibraryDialog(QDialog):
         QMessageBox.information(self, "导入歌词流程", (
             "方法一：复制歌词后一键导入（最快，推荐）\n"
             "1. 播放歌曲，在播放器里打开歌词页或桌面歌词；\n"
-            "2. 右键歌词 →「复制歌词」（QQ音乐、网易云音乐支持）；\n"
+            "2. 复制歌词：\n"
+            "   · QQ音乐 / 酷狗音乐：右键歌词 →「复制歌词」；\n"
+            "   · 网易云音乐电脑版没有「复制歌词」按钮：在歌词页拖选或\n"
+            "     Ctrl+A 选中歌词后按 Ctrl+C 复制；\n"
             "3. 回到本软件点「导入歌词…」：会自动读取剪贴板里的歌词，\n"
             "   并自动过滤制作名单、署名信息等非歌词行；\n"
             "   （按 Ctrl+Alt+K 可直接打开当前歌曲的入库窗口并填入）\n"
@@ -728,7 +753,7 @@ class LyricLibraryDialog(QDialog):
             "1. 获取歌词文件：\n"
             "   · 播放器里右键歌词 →「保存歌词 / 另存为」，得到 .lrc 文件；\n"
             "   · 或在本窗口点「在线搜索候选…」，直接选用网易云 / LRCLIB /\n"
-            "     QQ音乐 / 酷狗的歌词；\n"
+            "     QQ音乐 / 酷狗的歌词（不需要手动复制）；\n"
             "   · 播放器缓存里通常也有歌词文件（各版本位置不同，一般在\n"
             "     %APPDATA% 或 %LOCALAPPDATA% 下以播放器命名的目录中；\n"
             "     部分版本缓存为加密/JSON 格式，不一定能直接导入，优先用前两种）。\n"
@@ -783,10 +808,17 @@ class LyricLibraryDialog(QDialog):
         if not raw:
             self.status.setText("没有可导入的歌词内容。")
             return
-        # 剪贴板/空字段时：按首行“歌名 - 歌手”自动识别歌名与歌手
+        # 剪贴板/空字段时：按首行“歌名 - 歌手”（顺序可能相反）识别歌名与歌手
         header_applied = False
-        if source_label == "剪贴板" or not self.ed_title.text().strip():
-            header = parse_song_header(raw)
+        field_title = self.ed_title.text().strip()
+        field_artist = self.ed_artist.text().strip()
+        hint_title, hint_artist = field_title, field_artist
+        if source_label == "剪贴板" and not hint_title:
+            # 字段为空时用当前播放歌曲辅助判断首行顺序，不直接填错
+            hint_title = (getattr(self.overlay, "song_title", "") or "").strip()
+            hint_artist = (getattr(self.overlay, "song_artist", "") or "").strip()
+        if source_label == "剪贴板" or not field_title:
+            header = parse_song_header(raw, hint_title, hint_artist)
             if header:
                 self.ed_title.setText(header[0])
                 self.ed_artist.setText(header[1])
@@ -802,6 +834,11 @@ class LyricLibraryDialog(QDialog):
         notes = []
         if header_applied:
             notes.append("已从首行识别歌名/歌手")
+        elif source_label == "剪贴板":
+            if field_title:
+                notes.append("未确认首行歌名/歌手顺序，保留原歌名/歌手")
+            else:
+                notes.append("未识别到可确认的歌名/歌手首行，请手动填写")
         if raw.strip():
             entries = parse_lyrics(raw, title, artist)
             if (entries and isinstance(entries[0], (tuple, list))

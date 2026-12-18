@@ -109,7 +109,7 @@ def _repair_legacy_entry(entry: dict) -> bool:
     # 形如 artist="歌名 - 酷狗音乐"、title="歌手"：标题歌手颠倒，用 raw 首行还原
     m = re.match(r"^(.+?)\s*[-–—]\s*酷狗音乐\s*$", artist)
     if m:
-        header = parse_song_header(raw)
+        header = parse_song_header(raw, m.group(1).strip(), title)
         if header:
             new_title, new_artist = header[0].strip(), header[1].strip()
         else:
