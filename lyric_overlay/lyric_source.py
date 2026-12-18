@@ -45,6 +45,15 @@ _SECTION_TAG_RE = re.compile(
     r"instrumental|solo|refrain)\s*\d*\s*[\]】)）]$", re.IGNORECASE)
 # 纯音乐等占位提示
 _PLACEHOLDER_RE = re.compile(r"纯音乐|暂无歌词|此歌曲为没有填词的纯音乐")
+# 双语对照歌词识别用：假名/谚文=日韩原文；拉丁字母为主=英文原文；汉字为主=中文
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+_HAN_RE = re.compile(r"[\u4e00-\u9fff]")
+# 复制歌词首行“歌名 - 歌手”
+_HEADER_SPLIT_RE = re.compile(r"\s+[-–—]\s+")
+# 歌名/歌手里的括号附注，如“Memento (纯音乐)”
+_PAREN_NOTE_RE = re.compile(r"[（(\[].*?[)\]）]")
 # 已成功取到的歌词缓存：(歌名, 歌手) -> [(毫秒, 文本)]
 _CACHE: dict[tuple[str, str], list[tuple[int, str]]] = {}
 
@@ -109,6 +118,94 @@ def is_noise_line(text: str) -> bool:
                 or _SECTION_TAG_RE.match(text))
 
 
+def _line_kind(line: str) -> str:
+    """粗略判断一行歌词的语种：foreign=日/韩/英文等外文，zh=中文，other=其他。"""
+    if _KANA_RE.search(line) or _HANGUL_RE.search(line):
+        return "foreign"
+    han = len(_HAN_RE.findall(line))
+    latin = len(_LATIN_RE.findall(line))
+    if han and latin <= han:
+        return "zh"
+    if latin and latin > han:
+        return "foreign"
+    return "other"
+
+
+def pair_bilingual_lines(lines: list[str]):
+    """识别“原文 + 中文译文”逐行交替的双语歌词并配对。
+
+    酷狗等播放器复制非中文歌曲的歌词时，会把中文译文紧跟在每句原文后面。
+    若外文行绝大多数都紧跟着中文行（如一半原文一半译文），返回
+    [(原文, 译文), ...]（个别没有译文的行译文为 ""）；否则返回 None。
+    中文歌里零星夹英文句（如副歌英文）外文占比低、成对率也低，不会被误判。
+    """
+    if not lines:
+        return None
+    kinds = [_line_kind(ln) for ln in lines]
+    n = len(lines)
+    foreign = kinds.count("foreign")
+    zh = kinds.count("zh")
+    pairs = sum(1 for i in range(n - 1)
+                if kinds[i] == "foreign" and kinds[i + 1] == "zh")
+    if pairs < 4 or foreign < 4 or zh < 4:
+        return None
+    if pairs < 0.7 * foreign or foreign < 0.25 * n or zh < 0.25 * n:
+        return None
+    out: list[tuple[str, str]] = []
+    i = 0
+    while i < n:
+        if kinds[i] == "foreign" and i + 1 < n and kinds[i + 1] == "zh":
+            out.append((lines[i], lines[i + 1]))
+            i += 2
+        else:
+            out.append((lines[i], ""))
+            i += 1
+    return out
+
+
+def is_timed_entry(entry) -> bool:
+    """歌词条目是否为带时间戳的 (毫秒, 文本[, 译文])。"""
+    return (isinstance(entry, (tuple, list)) and len(entry) >= 2
+            and isinstance(entry[0], (int, float)))
+
+
+def entry_text(entry) -> str:
+    """取歌词条目的原文（时间戳 / 译文之外的正文）。"""
+    if isinstance(entry, (tuple, list)):
+        return str(entry[1] if is_timed_entry(entry) else entry[0])
+    return str(entry)
+
+
+def entry_trans(entry) -> str:
+    """取歌词条目附带的译文；没有则返回空串。"""
+    if isinstance(entry, (tuple, list)):
+        if is_timed_entry(entry):
+            return str(entry[2]) if len(entry) > 2 and entry[2] else ""
+        return str(entry[1]) if len(entry) > 1 and entry[1] else ""
+    return ""
+
+
+def parse_song_header(text: str):
+    """从复制来的歌词首行提取 (歌名, 歌手)。
+
+    播放器「复制歌词」的首行通常是“歌名 - 歌手”（如“Memento - nonoc (ノノック)”）。
+    找不到可拆分的首行时返回 None。
+    """
+    for raw in (text or "").splitlines():
+        line = _TAG_RE.sub("", raw).strip()
+        if not line or is_noise_line(line):
+            continue
+        if len(line) > 80:
+            return None
+        parts = _HEADER_SPLIT_RE.split(line, maxsplit=1)
+        if len(parts) == 2:
+            title, artist = parts[0].strip(), parts[1].strip()
+            if title and artist:
+                return title, artist
+        return None
+    return None
+
+
 def _is_header_line(line: str, title: str, artist: str) -> bool:
     """是否为“歌名/歌名-歌手”横幅行（入库或解析时需剔除）。"""
     nt, na = _norm(title), _norm(artist)
@@ -117,7 +214,22 @@ def _is_header_line(line: str, title: str, artist: str) -> bool:
     n = _norm(line)
     if not n:
         return True
-    return n in {nt, nt + na, nt + "-" + na, nt + "–" + na, nt + "—" + na}
+    titles = {nt}
+    base = _norm(_PAREN_NOTE_RE.sub("", title or ""))
+    if base:
+        titles.add(base)
+    if n in titles or (na and n in {t + na for t in titles}):
+        return True
+    if na:
+        for t in titles:
+            for sep in ("-", "–", "—"):
+                if not n.startswith(t + sep):
+                    continue
+                rest = n[len(t) + 1:]
+                # “歌名 - 歌手（附注）”这类横幅：副标题带括号补充信息时也算
+                if not rest or rest.startswith(na) or na.startswith(rest):
+                    return True
+    return False
 
 
 def clean_library_text(text: str, title: str = "", artist: str = "") -> str:
@@ -162,6 +274,8 @@ def parse_lyrics(text: str, title: str = "", artist: str = ""):
     """解析用户粘贴的歌词：有 LRC 时间戳则返回 [(毫秒, 文本)]，否则返回纯文本行。
 
     纯文本行无法按时间轴切句，只作为“标准歌词文本”供 OCR 对齐与显示。
+    非中文歌词里逐行对照的中文译文会自动配对成 (原文, 译文) 元组，
+    不再把译文当成独立歌词行。
     """
     timed = _parse_lrc(text)
     if timed:
@@ -172,31 +286,37 @@ def parse_lyrics(text: str, title: str = "", artist: str = ""):
         line = _TAG_RE.sub("", raw).strip()
         if line and not is_noise_line(line) and not _is_header_line(line, title, artist):
             lines.append(line)
-    return lines
+    paired = pair_bilingual_lines(lines)
+    return paired if paired else lines
 
 
 def drop_header_lines(entries, title: str, artist: str):
     """去掉歌词开头的“歌名 - 歌手”标题行（QQ/酷狗 LRC 常见）。"""
     if not entries:
         return entries
-    first = entries[0][1] if isinstance(entries[0], (tuple, list)) else entries[0]
-    nf, nt, na = _norm(first), _norm(title), _norm(artist)
-    if len(first) <= 60 and nt and (
-            nf == nt or (na and nf == nt + na)
-            or nf.startswith(nt + "-") or nf.startswith(nt + "–")):
+    first = entry_text(entries[0])
+    if len(first) <= 60 and _is_header_line(first, title, artist):
         return entries[1:]
     return entries
 
 
 def entries_to_raw(entries) -> str:
-    """把解析后的歌词还原为可保存的文本（有时间戳则输出 LRC）。"""
+    """把解析后的歌词还原为可保存的文本（有时间戳则输出 LRC，双语则恢复逐行对照）。"""
     if not entries:
         return ""
-    if isinstance(entries[0], (tuple, list)):
-        return "\n".join(
-            f"[{int(ms) // 60000:02d}:{int(ms) % 60000 / 1000:05.2f}]{text}"
-            for ms, text in entries)
-    return "\n".join(str(t) for t in entries)
+    out = []
+    for e in entries:
+        if is_timed_entry(e):
+            line = (f"[{int(e[0]) // 60000:02d}:"
+                    f"{int(e[0]) % 60000 / 1000:05.2f}]{entry_text(e)}")
+            trans = entry_trans(e)
+            out.append(line + (("\n" + trans) if trans else ""))
+        elif isinstance(e, (tuple, list)):
+            trans = entry_trans(e)
+            out.append(entry_text(e) + (("\n" + trans) if trans else ""))
+        else:
+            out.append(str(e))
+    return "\n".join(out)
 
 
 def parse_qrc(data: bytes):

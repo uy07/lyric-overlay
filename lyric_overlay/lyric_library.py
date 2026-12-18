@@ -13,7 +13,7 @@ import re
 import sys
 
 from .config import APP_DIR
-from .lyric_source import parse_lyrics
+from .lyric_source import parse_lyrics, parse_song_header
 
 LEGACY_PATH = os.path.join(APP_DIR, "lyrics_library.json")
 _KEY_RE = re.compile(r"[\s·・]+")
@@ -71,6 +71,30 @@ def _title_key(s: str) -> str:
     return _key(_PAREN_RE.sub("", s or ""))
 
 
+def _repair_legacy_entry(entry: dict) -> bool:
+    """修正旧版把酷狗滚动窗口标题保存成脏歌名/歌手的历史记录。"""
+    title = (entry.get("title") or "").strip()
+    artist = (entry.get("artist") or "").strip()
+    raw = entry.get("raw") or ""
+    new_title, new_artist = title, artist
+    # 形如 artist="酷狗音乐 歌手 -"：去掉品牌前缀与尾部横线
+    m = re.match(r"^酷狗音乐\s+(.+?)\s*[-–—]\s*$", artist)
+    if m:
+        new_artist = m.group(1).strip()
+    # 形如 artist="歌名 - 酷狗音乐"、title="歌手"：标题歌手颠倒，用 raw 首行还原
+    m = re.match(r"^(.+?)\s*[-–—]\s*酷狗音乐\s*$", artist)
+    if m:
+        header = parse_song_header(raw)
+        if header:
+            new_title, new_artist = header[0].strip(), header[1].strip()
+        else:
+            new_title, new_artist = m.group(1).strip(), title
+    if (new_title, new_artist) == (title, artist):
+        return False
+    entry["title"], entry["artist"] = new_title, new_artist
+    return True
+
+
 class LyricLibrary:
     """歌词库的读写与查找。"""
 
@@ -79,6 +103,11 @@ class LyricLibrary:
         self._entries = _read_entries(self.path)
         if path is None:
             self._migrate_legacy()
+        changed = False
+        for entry in self._entries:
+            changed = _repair_legacy_entry(entry) or changed
+        if changed:
+            self.save()
 
     def _migrate_legacy(self):
         """把旧版 AppData 中的歌词库迁移到软件目录（新库为空时才迁移）。"""

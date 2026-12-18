@@ -9,7 +9,7 @@ from PySide6.QtGui import (QColor, QFont, QFontMetrics, QPainter, QPainterPath,
 from PySide6.QtWidgets import QWidget
 
 from . import win32
-from .lyric_source import is_credit_line
+from .lyric_source import is_credit_line, is_timed_entry
 
 
 class LyricHistory:
@@ -90,6 +90,7 @@ class LyricOverlay(QWidget):
         self.history = LyricHistory()   # 已唱历史（离线回退用）
         self.lyrics: list[str] = []     # 联网取到的整首歌歌词
         self.lyric_times: list[int] = []  # 与 lyrics 一一对应的时间戳(毫秒)
+        self.lyric_trans: list[str] = []  # 与 lyrics 一一对应的随歌词自带译文（双语对照）
         self.lyric_index = None         # 当前句在整首歌词中的下标
         self.translations = {}          # 原文 -> 中文翻译缓存
         self.song_title = ""
@@ -180,7 +181,7 @@ class LyricOverlay(QWidget):
         """切歌：清空历史、时间轴与整首歌词状态。"""
         self.song_title, self.song_artist, self.player_name = title, artist, player
         self.history.reset()
-        self.lyrics, self.lyric_times = [], []
+        self.lyrics, self.lyric_times, self.lyric_trans = [], [], []
         self.lyric_index = None
         self._anchor = None
         self._paused = False
@@ -206,13 +207,23 @@ class LyricOverlay(QWidget):
         if not self.config.get("online_lyrics", True):
             return
         now = time.monotonic()
-        if lines and isinstance(lines[0], (tuple, list)) and len(lines[0]) == 2:
+        self.lyric_trans = []
+        if lines and isinstance(lines[0], (tuple, list)) and is_timed_entry(lines[0]):
             self.lyric_times = [int(e[0]) for e in lines]
             self.lyrics = [str(e[1]) for e in lines]
+            self.lyric_trans = [str(e[2]) if len(e) > 2 and e[2] else ""
+                                for e in lines]
+        elif lines and isinstance(lines[0], (tuple, list)):
+            # 无时间戳的双语对照歌词：(原文, 译文)
+            self.lyrics = [str(e[0]) for e in lines]
+            self.lyric_trans = [str(e[1]) if len(e) > 1 and e[1] else ""
+                                for e in lines]
+            self.lyric_times = []
         else:
             # 兼容无时间戳的纯文本歌词（此时只能靠 OCR 定位）
             self.lyrics = list(lines or [])
             self.lyric_times = []
+            self.lyric_trans = [""] * len(self.lyrics)
         self.lyric_index = None
         self._anchor = None
         self._paused = False
@@ -245,6 +256,7 @@ class LyricOverlay(QWidget):
         if not flag:
             # 关闭：清空整首歌词，回退历史模式
             self.lyrics, self.lyric_times = [], []
+            self.lyric_trans = []
             self.lyric_index = None
             self._anchor = None
             self._ocr_sync = False
@@ -488,13 +500,21 @@ class LyricOverlay(QWidget):
         if not confident and cur is not None and not seek \
                 and now - self._sync_at <= 20.0:
             # 窗口首行（当前句所在行）仍是当前句：视为尚未换句。
-            # 用高相似度，避免把“下一句与当前句相近”误判为还没换句
-            if self._ratio(self.lyrics[cur], window[0]) >= 0.88:
+            # 用高相似度，避免把“下一句与当前句相近”误判为还没换句；
+            # 双语歌词的桌面歌词首行可能是原文，也可能显示的是译文行
+            cur_views = [self.lyrics[cur]]
+            baked = self._baked_translation(cur)
+            if baked:
+                cur_views.append(baked)
+            if any(self._ratio(v, window[0]) >= 0.88 for v in cur_views):
                 self._jump_index = None
                 return
 
         incoming = window[pick:] if confident else window
         index = self._match_pair(incoming, cur, seek)
+        if index is None and confident and pick > 0:
+            # 高亮行没匹配上（如译文与库内译文版本不同）：退回整窗匹配
+            index = self._match_pair(window, cur, seek)
         if index is None:
             return
         if index == cur:
@@ -514,7 +534,11 @@ class LyricOverlay(QWidget):
         self.update()
 
     def _match_pair(self, incoming, cur, seek):
-        """把 OCR 的当前句（及其预告句）匹配到歌词库中的下标。"""
+        """把 OCR 的当前句（及其预告句）匹配到歌词库中的下标。
+
+        双语对照歌词的每句可能是原文或译文（桌面歌词窗口常两行都显示，
+        且高亮在译文上），因此原文与随歌词自带的译文都参与匹配。
+        """
         current = incoming[0]
         nxt = next((t for t in incoming[1:] if t), None)
         n = len(self.lyrics)
@@ -522,15 +546,22 @@ class LyricOverlay(QWidget):
         def r(a, b):
             return difflib.SequenceMatcher(None, a, b).ratio()
 
+        def sim(text, i):
+            v = r(text, self.lyrics[i])
+            trans = self._baked_translation(i)
+            return max(v, r(text, trans)) if trans else v
+
         lo, hi = 0, n
         if cur is not None and not seek:
             lo = max(0, cur - 2)
             hi = min(n, cur + 9)
         best_i, best_score = None, 0.0
         for i in range(lo, hi):
-            v = r(current, self.lyrics[i])
+            v = sim(current, i)
             if nxt and i + 1 < n:
-                v += 0.5 * r(nxt, self.lyrics[i + 1])
+                # 桌面歌词的第二行可能是当前句自己的译文，不算下一句的加分
+                if nxt not in (self.lyrics[i], self._baked_translation(i)):
+                    v += 0.5 * sim(nxt, i + 1)
             # 轻微偏好顺序推进：避免重复句在窗口内来回跳
             if cur is not None:
                 if i > cur + 1:
@@ -539,14 +570,21 @@ class LyricOverlay(QWidget):
                     v -= 0.02 * (cur - i)
             if v > best_score:
                 best_i, best_score = i, v
-        if best_i is None or r(current, self.lyrics[best_i]) < 0.5:
+        if best_i is None or sim(current, best_i) < 0.5:
             return None
         return best_i
 
+    def _baked_translation(self, index):
+        """库里随歌词自带的中文译文（双语对照歌词）；没有返回空串。"""
+        if index is not None and 0 <= index < len(self.lyric_trans):
+            return self.lyric_trans[index] or ""
+        return ""
+
     def _announce_current(self):
-        """当前句变化时，按需请求翻译。"""
+        """当前句变化时，按需请求翻译（已有随歌词导入的译文则不再联网翻译）。"""
         if (self.config["translate_enabled"] and self.lyrics
-                and self.lyric_index is not None):
+                and self.lyric_index is not None
+                and not self._baked_translation(self.lyric_index)):
             self.request_translation.emit(self.lyrics[self.lyric_index])
 
     def _scroll_to_new(self):
@@ -855,9 +893,10 @@ class LyricOverlay(QWidget):
             p.setPen(draw)
             p.drawText(QRectF(pad, y, tw, line_h),
                        align | Qt.AlignmentFlag.AlignVCenter, line)
-            # 当前句下方：显示中文翻译（小字）
+            # 当前句下方：显示中文翻译（小字；优先用随歌词导入的译文）
             if is_current and c["translate_enabled"]:
-                zh = self.translations.get(line)
+                zh = (self._baked_translation(self.lyric_index)
+                      or self.translations.get(line))
                 if zh:
                     p.setFont(self._font(max(10, int(c["font_size"] * 0.5))))
                     p.setPen(QColor(255, 255, 255, 175))

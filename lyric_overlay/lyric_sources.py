@@ -13,7 +13,8 @@ import urllib.request
 
 from PySide6.QtCore import QThread, Signal
 
-from .lyric_source import drop_header_lines, entries_to_raw, parse_lyrics
+from .lyric_source import (drop_header_lines, entries_to_raw, entry_text,
+                           entry_trans, is_timed_entry, parse_lyrics)
 
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
 
@@ -33,13 +34,18 @@ def _norm(s: str) -> str:
 
 def _candidate(source, title, artist, raw, req_title=None, req_artist=None):
     """把原始 LRC/纯文本整理成候选记录；无有效歌词时返回 None。"""
-    entries = parse_lyrics(raw or "")
+    entries = parse_lyrics(raw or "", title, artist)
     entries = drop_header_lines(entries, title, artist)
     entries = drop_header_lines(entries, req_title or title, req_artist or artist)
     if not entries:
         return None
-    timed = isinstance(entries[0], (tuple, list))
-    preview = "\n".join(t for _, t in entries) if timed else "\n".join(entries)
+    timed = is_timed_entry(entries[0])
+    rows = []
+    for e in entries:
+        text = entry_text(e)
+        trans = entry_trans(e)
+        rows.append(text + (f"\n{trans}" if trans else ""))
+    preview = "\n".join(rows)
     return {
         "source": source,
         "title": (title or "").strip() or "未知歌曲",

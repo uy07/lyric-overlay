@@ -14,7 +14,8 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
                              QVBoxLayout)
 
 from .lyric_library import LyricLibrary, library_dir
-from .lyric_source import clean_library_text, entries_to_raw, parse_qrc
+from .lyric_source import (clean_library_text, entries_to_raw, is_timed_entry,
+                           parse_lyrics, parse_qrc, parse_song_header)
 from .lyric_sources import CandidateFetchThread
 
 # 深色主题样式表
@@ -491,8 +492,9 @@ class LyricLibraryDialog(QDialog):
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
         tip = QLabel("点「导入歌词…」会自动读取剪贴板里的歌词（剪贴板没有歌词时改为选择文件），"
-                     "并自动过滤制作名单、署名信息等非歌词行；保存后按「歌名+歌手」自动匹配，"
-                     "命中时优先于联网歌词。支持纯文本或带 [00:12.34] 时间戳的 LRC。")
+                     "并自动过滤制作名单、署名信息等非歌词行；从剪贴板导入时会按首行（如“歌名 - 歌手”）"
+                     "自动识别歌名/歌手；非中文歌词自带的中文译文会自动与原文配对，当前句同时显示原文和译文。"
+                     "保存后按「歌名+歌手」自动匹配，命中时优先于联网歌词。支持纯文本或带 [00:12.34] 时间戳的 LRC。")
         tip.setWordWrap(True)
         tip.setStyleSheet("color: #8b93a4; font-size: 12px;")
         root.addWidget(tip)
@@ -672,7 +674,8 @@ class LyricLibraryDialog(QDialog):
             "3. 选中文件 → 保存。导入后原文件可自行删除。\n\n"
             "说明：纯文本歌词（无时间戳）由桌面歌词同步当前句；\n"
             "带时间戳的 LRC 会保留时间标签；导入与播放器桌面歌词同一版本的\n"
-            "歌词时，当前句对得最准。"))
+            "歌词时，当前句对得最准。酷狗复制非中文歌曲歌词时自带的中文译文\n"
+            "会自动与原文配对（不再当成独立歌词行），当前句同时显示原文+译文。"))
 
     def _open_library_folder(self):
         """打开歌词库文件夹，提示可把歌词文件粘贴进去再导入。"""
@@ -703,15 +706,35 @@ class LyricLibraryDialog(QDialog):
         if not raw:
             self.status.setText("没有可导入的歌词内容。")
             return
-        cleaned = clean_library_text(raw, self.ed_title.text().strip(),
-                                     self.ed_artist.text().strip())
+        # 剪贴板/空字段时：按首行“歌名 - 歌手”自动识别歌名与歌手
+        header_applied = False
+        if source_label == "剪贴板" or not self.ed_title.text().strip():
+            header = parse_song_header(raw)
+            if header:
+                self.ed_title.setText(header[0])
+                self.ed_artist.setText(header[1])
+                header_applied = True
+        title, artist = self.ed_title.text().strip(), self.ed_artist.text().strip()
+        cleaned = clean_library_text(raw, title, artist)
         removed = 0
         if cleaned.strip():
             removed = (len([ln for ln in raw.splitlines() if ln.strip()])
                        - len([ln for ln in cleaned.splitlines() if ln.strip()]))
             raw = cleaned
         self.ed_raw.setPlainText(raw)
-        note = f"，已自动过滤 {removed} 行非歌词内容" if removed else ""
+        notes = []
+        if header_applied:
+            notes.append("已从首行识别歌名/歌手")
+        if raw.strip():
+            entries = parse_lyrics(raw, title, artist)
+            if (entries and isinstance(entries[0], (tuple, list))
+                    and not is_timed_entry(entries[0])):
+                paired = sum(1 for e in entries if len(e) > 1 and e[1])
+                if paired:
+                    notes.append(f"识别到双语对照 {paired} 句，当前句将同时显示原文和译文")
+        if removed:
+            notes.append(f"已自动过滤 {removed} 行非歌词内容")
+        note = ("，" + "；".join(notes)) if notes else ""
         self.status.setText(
             f"已从{source_label}导入{extra}{note}，确认歌名/歌手后点「保存并应用」。")
 
@@ -813,7 +836,9 @@ class LyricLibraryDialog(QDialog):
         if not lines:
             self.status.setText("已保存，但没有解析出歌词行，请检查粘贴内容。")
             return
-        self.status.setText(f"已保存（{len(lines)} 行）。")
+        words = "句" if (isinstance(lines[0], (tuple, list))
+                         and not is_timed_entry(lines[0])) else "行"
+        self.status.setText(f"已保存（{len(lines)} {words}）。")
         self._apply_if_current(title, artist)
 
     def _apply_if_current(self, title, artist):
