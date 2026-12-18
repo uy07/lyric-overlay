@@ -4,7 +4,7 @@
 """
 import os
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
                              QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
@@ -13,7 +13,8 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
                              QPlainTextEdit, QPushButton, QSlider, QSpinBox,
                              QVBoxLayout)
 
-from .lyric_library import LyricLibrary, library_dir
+from .lyric_library import (PLAYER_LIBRARY_KEYS, PLAYER_LIBRARY_NAMES,
+                            LyricLibraries, library_dir)
 from .lyric_source import (clean_library_text, entries_to_raw, is_timed_entry,
                            parse_lyrics, parse_qrc, parse_song_header)
 from .lyric_sources import CandidateFetchThread
@@ -93,11 +94,14 @@ class SettingsDialog(QDialog):
     until the user actively closes it (window X / 右上角 — 按钮).
     """
 
+    player_mode_changed = Signal(str)
+
     def __init__(self, config, overlay, parent=None, started=False, on_start=None):
         super().__init__(parent)
         self.config = config
         self.overlay = overlay
-        self.library = getattr(overlay, "library", None) or LyricLibrary()
+        self.libraries = getattr(overlay, "libraries", None) or LyricLibraries()
+        self._last_mode = str(config.get("player_mode", "auto"))
         self.on_start = on_start
         self.hi_color = QColor(config["highlight_color"])
         self.txt_color = QColor(config["text_color"])
@@ -304,20 +308,27 @@ class SettingsDialog(QDialog):
         return behavior
 
     def _build_library(self):
-        """构建“歌词库”分组：本地歌词优先于联网结果。"""
+        """构建“歌词库”分组：本地歌词优先于联网结果，按播放器分库自动切换。"""
         c = self.config
-        box = QGroupBox("歌词库（本地优先）")
+        box = QGroupBox("歌词库（本地优先 · 按播放器分库）")
         lay = QVBoxLayout(box)
         lay.setSpacing(8)
-        tip = QLabel("联网找不到或歌词不准的歌曲，可在库窗口中粘贴/导入整首歌词，"
-                     "也可在线搜索多源候选。保存后按「歌名+歌手」匹配，命中时优先于联网歌词。")
+        tip = QLabel("QQ音乐 / 酷狗音乐 / 网易云音乐 各有一个独立歌词库，按播放器模式自动切换"
+                     "（自动识别时跟随正在播放的播放器；手动模式使用所指定播放器的库）。"
+                     "联网找不到或歌词不准的歌曲，可在库窗口中粘贴/导入整首歌词，"
+                     "也可在线搜索多源候选；保存后按「歌名+歌手」匹配，命中时优先于联网歌词。")
         tip.setWordWrap(True)
         tip.setStyleSheet("color: #6f7787; font-size: 11px;")
         lay.addWidget(tip)
+        self.lib_info = QLabel("")
+        self.lib_info.setWordWrap(True)
+        self.lib_info.setStyleSheet("color: #cfd3dc; font-size: 12px;")
+        lay.addWidget(self.lib_info)
         row = QHBoxLayout()
         self.lib_edit = QPushButton("编辑当前歌曲歌词…")
         self.lib_manage = QPushButton("管理歌词库…")
-        self.lib_edit.setToolTip("用当前播放歌曲填充歌名/歌手，粘贴歌词后保存并立即生效。")
+        self.lib_edit.setToolTip(
+            "用当前播放歌曲填充歌名/歌手，保存到当前播放器对应的歌词库并立即生效。")
         self.lib_edit.clicked.connect(lambda: self._open_library(prefill=True))
         self.lib_manage.clicked.connect(lambda: self._open_library(prefill=False))
         row.addWidget(self.lib_edit)
@@ -329,15 +340,30 @@ class SettingsDialog(QDialog):
         self.clip_enabled.setChecked(c.get("clipboard_import", True))
         self.clip_enabled.setToolTip(
             "在音乐软件中复制歌词后按 Ctrl+Alt+K，会自动用当前歌曲打开入库窗口，\n"
-            "确认后一键保存并立即生效。")
+            "保存到当前播放器对应的歌词库并立即生效。")
         lay.addWidget(self.clip_enabled)
+        self.refresh_library_status()
         return box
 
+    def refresh_library_status(self):
+        """刷新“当前歌词库”说明（播放器模式或当前播放器变化时调用）。"""
+        if not hasattr(self, "lib_info"):
+            return
+        mode = self.config.get("player_mode", "auto")
+        if mode in PLAYER_LIBRARY_KEYS:
+            key, suffix = mode, "手动指定模式"
+        else:
+            key = self.libraries.active_key
+            suffix = "自动识别模式，随正在播放的播放器自动切换"
+        self.lib_info.setText(
+            f"当前歌词库：{PLAYER_LIBRARY_NAMES.get(key, key)} · {suffix}")
+        self.lib_info.setToolTip(f"库文件：{self.libraries.get(key).path}")
+
     def _open_library(self, prefill: bool, clipboard_raw=None):
-        """打开歌词库编辑窗口。"""
-        if self.library is None:
-            self.library = LyricLibrary()
-        LyricLibraryDialog(self.library, self.overlay, self,
+        """打开歌词库编辑窗口（默认定位到当前播放器对应的库）。"""
+        if self.libraries is None:
+            self.libraries = LyricLibraries()
+        LyricLibraryDialog(self.libraries, self.overlay, self,
                            prefill_current=prefill,
                            clipboard_raw=clipboard_raw).exec()
 
@@ -419,9 +445,14 @@ class SettingsDialog(QDialog):
     def _live(self):
         """控件变化时：收集配置并实时应用到悬浮窗。"""
         self._collect()
+        mode = self.config.get("player_mode", "auto")
+        if mode != self._last_mode:
+            self._last_mode = mode
+            self.player_mode_changed.emit(mode)
         self.overlay.apply_config()
         self.overlay.set_locked(self.config["locked"])
         self.overlay.set_online_lyrics(self.config["online_lyrics"])
+        self.refresh_library_status()
 
     # ---- 对外接口 ----
     def set_started(self, flag):
@@ -463,6 +494,8 @@ class SettingsDialog(QDialog):
         self._paint_btn(self.hi_btn, self.hi_color)
         self._paint_btn(self.txt_btn, self.txt_color)
         self._paint_btn(self.bg_btn, self.bg_color)
+        self._last_mode = str(c.get("player_mode", "auto"))
+        self.refresh_library_status()
         for w in widgets:
             w.blockSignals(False)
 
@@ -477,10 +510,12 @@ class SettingsDialog(QDialog):
 class LyricLibraryDialog(QDialog):
     """本地歌词库编辑窗口：左侧列表，右侧歌名/歌手/歌词正文。"""
 
-    def __init__(self, library: LyricLibrary, overlay, parent=None,
+    def __init__(self, libraries: LyricLibraries, overlay, parent=None,
                  prefill_current=True, clipboard_raw=None):
         super().__init__(parent)
-        self.library = library
+        self.libraries = libraries
+        self.lib_key = self.libraries.active_key
+        self.library = self.libraries.get(self.lib_key)
         self.overlay = overlay
         self._clipboard_raw = clipboard_raw
         self.setWindowTitle("歌词库")
@@ -491,6 +526,19 @@ class LyricLibraryDialog(QDialog):
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        top.addWidget(QLabel("所属播放器歌词库"))
+        self.lib_combo = QComboBox()
+        for key in self.libraries.keys():
+            self.lib_combo.addItem(f"{PLAYER_LIBRARY_NAMES[key]}歌词库", key)
+        self.lib_combo.setCurrentIndex(max(0, self.lib_combo.findData(self.lib_key)))
+        top.addWidget(self.lib_combo)
+        note = QLabel("默认随播放器自动切换；这里可切换查看或编辑其他播放器的歌词库")
+        note.setStyleSheet("color: #6f7787; font-size: 11px;")
+        top.addWidget(note)
+        top.addStretch(1)
+        root.addLayout(top)
         tip = QLabel("点「导入歌词…」会自动读取剪贴板里的歌词（剪贴板没有歌词时改为选择文件），"
                      "并自动过滤制作名单、署名信息等非歌词行；从剪贴板导入时会按首行（如“歌名 - 歌手”）"
                      "自动识别歌名/歌手；非中文歌词自带的中文译文会自动与原文配对，只显示主要原文语言"
@@ -499,12 +547,14 @@ class LyricLibraryDialog(QDialog):
         tip.setWordWrap(True)
         tip.setStyleSheet("color: #8b93a4; font-size: 12px;")
         root.addWidget(tip)
-        self.path_label = QLabel(f"库文件：{self.library.path}")
+        self.path_label = QLabel("")
         self.path_label.setWordWrap(True)
         self.path_label.setStyleSheet("color: #5f6675; font-size: 10px;")
         self.path_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)
         root.addWidget(self.path_label)
+        self.lib_combo.currentIndexChanged.connect(self._switch_library)
+        self._update_path_label()
 
         body = QHBoxLayout()
         body.setSpacing(12)
@@ -560,7 +610,7 @@ class LyricLibraryDialog(QDialog):
         self.btn_search.clicked.connect(self._search_online)
         self.btn_folder = QPushButton("打开歌词库文件夹")
         self.btn_folder.setToolTip(
-            "打开软件自带的 lyrics 文件夹。\n"
+            "打开软件自带的 lyrics 文件夹（内含各播放器独立的歌词库文件）。\n"
             "找不到播放器缓存目录时，可以把歌词文件直接粘贴到该文件夹，\n"
             "再点「导入歌词…」（会从这里开始浏览）。")
         self.btn_folder.clicked.connect(self._open_library_folder)
@@ -597,6 +647,25 @@ class LyricLibraryDialog(QDialog):
             self._fill_current()
         if clipboard_raw:
             self._load_text(clipboard_raw, "剪贴板")
+
+    def _update_path_label(self):
+        """刷新当前编辑库的路径说明。"""
+        self.path_label.setText(
+            f"当前编辑：{PLAYER_LIBRARY_NAMES.get(self.lib_key, self.lib_key)}歌词库 · {self.library.path}")
+
+    def _switch_library(self, _index):
+        """切换要查看/编辑的播放器歌词库（不影响正在播放的自动选库）。"""
+        key = self.lib_combo.currentData()
+        if not key or key == self.lib_key:
+            return
+        self.lib_key = key
+        self.library = self.libraries.get(key)
+        self._update_path_label()
+        self.ed_title.clear()
+        self.ed_artist.clear()
+        self.ed_raw.clear()
+        self._refresh()
+        self.status.setText(f"已切换到 {PLAYER_LIBRARY_NAMES.get(key, key)} 歌词库。")
 
     def _refresh(self):
         """按库内容重建左侧列表。"""
@@ -673,7 +742,9 @@ class LyricLibraryDialog(QDialog):
             "   直接复制粘贴到这个文件夹；\n"
             "2. 回到本窗口点「导入歌词…」，浏览会从该文件夹开始；\n"
             "3. 选中文件 → 保存。导入后原文件可自行删除。\n\n"
-            "说明：纯文本歌词（无时间戳）由桌面歌词同步当前句；\n"
+            "说明：每个播放器（QQ音乐 / 酷狗音乐 / 网易云音乐）使用独立的歌词库，\n"
+            "按播放器模式自动切换；本窗口顶部下拉可切换查看/编辑其他播放器的歌词库。\n"
+            "纯文本歌词（无时间戳）由桌面歌词同步当前句；\n"
             "带时间戳的 LRC 会保留时间标签；导入与播放器桌面歌词同一版本的\n"
             "歌词时，当前句对得最准。酷狗复制非中文歌曲歌词时自带的中文译文\n"
             "会自动与原文配对、只显示主要原文语言（译文不显示，仅用于同步当前句）。"))
@@ -687,9 +758,14 @@ class LyricLibraryDialog(QDialog):
             QMessageBox.warning(self, "歌词库文件夹",
                                 f"无法打开文件夹：\n{folder}\n{exc}")
             return
+        files = "\n".join(
+            f"· {PLAYER_LIBRARY_NAMES[k]}：lyrics_library_{k}.json"
+            for k in self.libraries.keys())
         QMessageBox.information(
             self, "把歌词文件粘贴到歌词库文件夹",
             f"已打开歌词库文件夹：\n{folder}\n\n"
+            f"各播放器歌词库文件：\n{files}\n"
+            f"当前编辑：{self.library.path}\n\n"
             "找不到播放器缓存目录时，可以这样做：\n"
             "1. 把 .lrc / .txt / .qrc 歌词文件复制粘贴到该文件夹；\n"
             "2. 回到本窗口点「导入歌词…」（浏览会从这个文件夹开始）；\n"
@@ -846,6 +922,12 @@ class LyricLibraryDialog(QDialog):
         """保存的歌词若匹配当前播放歌曲，立即套用（含时间轴）。"""
         ov = self.overlay
         if not ov.song_title:
+            return
+        if self.lib_key != self.libraries.active_key:
+            self.status.setText(
+                f"已保存到 {PLAYER_LIBRARY_NAMES.get(self.lib_key, self.lib_key)} 歌词库；"
+                f"当前使用的是 {PLAYER_LIBRARY_NAMES.get(self.libraries.active_key, '')} 歌词库，"
+                "未应用到当前歌曲。")
             return
         if self.library.find(ov.song_title, ov.song_artist) is not self.library.find(title, artist):
             return

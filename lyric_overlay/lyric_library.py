@@ -1,7 +1,9 @@
-"""本地歌词库：保存用户粘贴的整首歌词，联网找不到时优先使用。
+"""本地歌词库：按播放器分库存放用户粘贴的整首歌词，联网找不到时优先使用。
 
-歌词库作为软件附属数据存在：打包后位于 exe 同目录的 lyrics\\lyrics_library.json，
-源码运行时位于项目根目录的 lyrics\\ 下，可随软件目录一起移动；若该目录不可写
+每个播放器（QQ音乐 / 酷狗音乐 / 网易云音乐）对应一个独立的歌词库文件
+lyrics\\lyrics_library_<mode>.json，随播放器模式自动切换；旧版单文件
+lyrics\\lyrics_library.json 在首次启动时自动复制到三个分库作为初始内容
+（原文件保留不动）。库目录可随软件目录一起移动；若该目录不可写
 （如安装在 Program Files），自动回退到 %APPDATA%/GameLyricOverlay。
 每条记录为 {"title", "artist", "raw"}；raw 是原始粘贴文本，读取时再解析，
 因此纯文本和带时间戳的 LRC 都可以保存。匹配时先按“歌名+歌手”，
@@ -16,6 +18,15 @@ from .config import APP_DIR
 from .lyric_source import parse_lyrics, parse_song_header
 
 LEGACY_PATH = os.path.join(APP_DIR, "lyrics_library.json")
+LEGACY_FILE = "lyrics_library.json"
+PLAYER_LIBRARY_KEYS = ("qqmusic", "kugou", "cloudmusic")
+PLAYER_LIBRARY_NAMES = {
+    "qqmusic": "QQ音乐",
+    "kugou": "酷狗音乐",
+    "cloudmusic": "网易云音乐",
+}
+PLAYER_NAME_TO_KEY = {name: key for key, name in PLAYER_LIBRARY_NAMES.items()}
+DEFAULT_LIBRARY_KEY = "kugou"
 _KEY_RE = re.compile(r"[\s·・]+")
 _PAREN_RE = re.compile(r"[（(\[].*?[)\]）]")
 
@@ -44,8 +55,22 @@ def library_dir() -> str:
 
 
 def default_path() -> str:
-    """默认歌词库文件路径。"""
-    return os.path.join(library_dir(), "lyrics_library.json")
+    """旧版单库文件路径（首次升级时作为三个分库的初始内容来源）。"""
+    return os.path.join(library_dir(), LEGACY_FILE)
+
+
+def library_path(key: str, folder=None) -> str:
+    """某个播放器对应歌词库的文件路径。"""
+    return os.path.join(folder or library_dir(), f"lyrics_library_{key}.json")
+
+
+def _write_entries(path, entries):
+    """原子化写入歌词库文件。"""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(entries, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
 
 
 def _read_entries(path) -> list[dict]:
@@ -98,10 +123,10 @@ def _repair_legacy_entry(entry: dict) -> bool:
 class LyricLibrary:
     """歌词库的读写与查找。"""
 
-    def __init__(self, path=None):
+    def __init__(self, path=None, migrate_legacy=True):
         self.path = path or default_path()
         self._entries = _read_entries(self.path)
-        if path is None:
+        if path is None and migrate_legacy:
             self._migrate_legacy()
         changed = False
         for entry in self._entries:
@@ -120,11 +145,7 @@ class LyricLibrary:
 
     def save(self):
         """原子化写入磁盘，避免中途失败损坏文件。"""
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self._entries, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+        _write_entries(self.path, self._entries)
 
     def entries(self) -> list[dict]:
         """返回全部记录的副本（供界面列表使用）。"""
@@ -175,3 +196,90 @@ class LyricLibrary:
         self._entries.remove(entry)
         self.save()
         return True
+
+
+class LyricLibraries:
+    """按播放器区分的一组歌词库，随当前播放器/播放器模式自动切换。"""
+
+    def __init__(self, folder=None):
+        self.folder = folder or library_dir()
+        self._seed_from_legacy(folder is None)
+        self._libs = {
+            key: LyricLibrary(library_path(key, self.folder), migrate_legacy=False)
+            for key in PLAYER_LIBRARY_KEYS
+        }
+        self.mode = "auto"              # 与配置 player_mode 同步
+        self.active_key = DEFAULT_LIBRARY_KEY
+
+    def _seed_from_legacy(self, allow_appdata):
+        """首次升级：把旧版单库内容复制到三个播放器分库（原文件保留不动）。"""
+        paths = [library_path(key, self.folder) for key in PLAYER_LIBRARY_KEYS]
+        if any(os.path.exists(p) for p in paths):
+            return
+        legacy = _read_entries(os.path.join(self.folder, LEGACY_FILE))
+        if not legacy and allow_appdata:
+            legacy = _read_entries(LEGACY_PATH)
+        if not legacy:
+            return
+        for path in paths:
+            entries = [dict(e) for e in legacy]
+            for entry in entries:
+                _repair_legacy_entry(entry)
+            _write_entries(path, entries)
+
+    def keys(self):
+        """全部播放器歌词库的标识。"""
+        return list(PLAYER_LIBRARY_KEYS)
+
+    def name(self, key=None):
+        """歌词库对应的显示名（即播放器名）。"""
+        return PLAYER_LIBRARY_NAMES.get(key or self.active_key, "")
+
+    def get(self, key=None):
+        """取指定播放器的歌词库；key 无效时回退当前库。"""
+        return self._libs.get(key) or self.current
+
+    @property
+    def current(self):
+        """当前生效的歌词库。"""
+        return self._libs.get(self.active_key) or self._libs[DEFAULT_LIBRARY_KEY]
+
+    @property
+    def path(self):
+        return self.current.path
+
+    def set_mode(self, mode):
+        """同步播放器模式：手动模式固定对应库，auto 由播放器检测决定。"""
+        self.mode = mode if mode in self._libs else "auto"
+        if self.mode != "auto":
+            self.active_key = self.mode
+
+    def set_player(self, player_name):
+        """自动模式下按当前活动播放器切换歌词库。"""
+        key = PLAYER_NAME_TO_KEY.get(player_name)
+        if key and self.mode == "auto":
+            self.active_key = key
+
+    def key_for_player(self, player_name):
+        """取某播放器应使用的歌词库标识：手动模式返回固定库，否则按播放器名映射。"""
+        if self.mode != "auto":
+            return self.mode
+        return PLAYER_NAME_TO_KEY.get(player_name) or self.active_key
+
+    def entries(self):
+        return self.current.entries()
+
+    def find(self, title, artist):
+        return self.current.find(title, artist)
+
+    def lookup_lines(self, title, artist):
+        return self.current.lookup_lines(title, artist)
+
+    def get_raw(self, title, artist):
+        return self.current.get_raw(title, artist)
+
+    def upsert(self, title, artist, raw):
+        return self.current.upsert(title, artist, raw)
+
+    def remove(self, title, artist):
+        return self.current.remove(title, artist)

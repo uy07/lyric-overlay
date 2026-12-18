@@ -17,14 +17,14 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from . import config, hotkeys, win32
 from .capture import CaptureThread
-from .lyric_library import LyricLibrary
+from .lyric_library import LyricLibraries
 from .lyric_source import LyricFetchThread
 from .media_session import MediaClockThread
 from .overlay import LyricOverlay
 from .settings_dialog import SettingsDialog
 from .translate import TranslateThread
 
-BUILD_TAG = "2026-12-19b"  # 构建标识：显示在托盘提示与菜单底部，便于确认版本
+BUILD_TAG = "2026-12-19c"  # 构建标识：显示在托盘提示与菜单底部，便于确认版本
 
 _ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 
@@ -92,8 +92,10 @@ class App:
         # ---- 配置与组件 ----
         self.cfg = config.load()
         self.overlay = LyricOverlay(self.cfg)
-        self.library = LyricLibrary()
-        self.overlay.library = self.library  # 设置面板共享同一个歌词库实例
+        self.libraries = LyricLibraries()   # 按播放器分库，随播放器/模式自动切换
+        self.libraries.set_mode(self.cfg.get("player_mode", "auto"))
+        self.overlay.libraries = self.libraries  # 设置面板与热键入库共享同一组库
+        self._fetch_keys = {}   # (歌名, 歌手) -> 发起联网请求时的歌词库标识
         self.capture = CaptureThread(self.cfg)
         self.translator = TranslateThread()
         self.lyrics = LyricFetchThread()
@@ -166,23 +168,32 @@ class App:
         if self._dialog is not None:
             self._dialog.refresh()
 
-    def _on_song_lyrics(self, title, artist, _player):
-        """切歌时：若开启了联网歌词，则优先取本地歌词库，否则联网抓取。"""
+    def _on_song_lyrics(self, title, artist, player):
+        """切歌时：按当前播放器切换到对应歌词库，再优先取本地歌词，否则联网。"""
+        self.libraries.set_player(player)
+        if self._dialog is not None:
+            self._dialog.refresh_library_status()
         self._request_lyrics(title, artist)
 
     def _request_lyrics(self, title, artist):
-        """歌词请求入口：本地歌词库命中则直接使用，否则交给联网线程。"""
+        """歌词请求入口：对应歌词库命中则直接使用，否则交给联网线程。"""
         if not self.cfg.get("online_lyrics", True):
             return
-        lines = self.library.lookup_lines(title, artist)
+        self.libraries.set_player(self.overlay.player_name)
+        key = self.libraries.key_for_player(self.overlay.player_name)
+        lines = self.libraries.get(key).lookup_lines(title, artist)
         if lines:
             self.overlay.set_lyrics(title, artist, lines, source="library")
         else:
+            self._fetch_keys[(title, artist)] = key
             self.lyrics.request(title, artist)
 
     def _on_fetched(self, title, artist, lines):
-        """联网结果：库里有同一首歌时忽略，保证本地歌词优先。"""
-        if self.library.lookup_lines(title, artist):
+        """联网结果：对应歌词库已有同一首歌时忽略，保证本地歌词优先。"""
+        key = self._fetch_keys.pop((title, artist), None)
+        if key is not None and key != self.libraries.key_for_player(self.overlay.player_name):
+            return
+        if self.libraries.get(key or self.libraries.active_key).lookup_lines(title, artist):
             return
         self.overlay.set_lyrics(title, artist, lines)
 
@@ -203,12 +214,19 @@ class App:
         if self._dialog is None:
             self._dialog = SettingsDialog(self.cfg, self.overlay,
                                           started=self._started, on_start=self._on_start)
+            self._dialog.player_mode_changed.connect(self._on_player_mode_changed)
         else:
             self._dialog.refresh()
             self._dialog.set_started(self._started)
         self._dialog.show()
         self._dialog.raise_()
         self._dialog.activateWindow()
+
+    def _on_player_mode_changed(self, mode):
+        """设置面板切换播放器模式：手动模式固定对应歌词库，auto 继续跟随播放器。"""
+        self.libraries.set_mode(mode)
+        if self._dialog is not None:
+            self._dialog.refresh_library_status()
 
     def _on_start(self):
         """点击“开始使用”：显示悬浮窗并启动各后台线程。"""
