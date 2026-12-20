@@ -31,6 +31,23 @@ _CREDIT_RE = re.compile(
     r"吉他|贝斯|鼓|键盘|弦乐|乐器|配唱|后期|统筹|企划|策划|宣传|艺人|演唱|原唱|翻唱|人声|伴唱|"
     r"封面|推广|摄影|美术|设计|录音师|录音室|混音室|混缩|音频编辑|声音技术|指挥|版权|声明|"
     r"OP|SP)\s*[:：#＃·]", re.IGNORECASE)
+# 强署名标签：OCR 常把冒号吃掉（如“作词天赐”“制作黄成成”），或改用空格 / # / / 分隔，
+# 这些词位于行首基本都是制作名单，不要求后面有冒号。
+_CREDIT_PREFIX_RE = re.compile(
+    r"^\s*(作词|作曲|编曲|词曲|编曲制作|作词作曲|混音|母带|录音师|录音室|混音室|混音师|"
+    r"制作人|制作|监制|出品人|联合出品|音乐出品|总出品|封面设计|音频编辑|人声录音|"
+    r"配唱制作|后期制作|艺人统筹|版权声明|著作权|企划|策划|统筹|宣传|发行)\s*[:：#＃·/\-－]?\s*",
+    re.IGNORECASE)
+# 版权声明行（如“TME享有本翻译作品的著作权”）
+_COPYRIGHT_RE = re.compile(
+    r"TME享有|本翻译作品|著作权|版权所有|未经许可不得|未经授权|不得翻唱|"
+    r"all rights reserved", re.IGNORECASE)
+# 英文制作名单标签（如“Recording & Mix：…”“Executive Produce：…”）
+_EN_CREDIT_RE = re.compile(
+    r"^\s*(?:Executive\s+Produce\w*|Sound\s+Produce\w*|Recording(?:\s*(?:&|and)\s*\w+)?|"
+    r"Mix(?:ing)?|Master(?:ing)?|Producer|Lyrics?|Composer|Arranger|Arrangement|"
+    r"Assistant|Vocal(?:s)?|Guitar|Bass|Drums?|Keyboard|Strings?|Engineer(?:ing)?|"
+    r"Studio|Director|Production|Music|Words?|OP|SP)\b[^:：]{0,40}[:：]", re.IGNORECASE)
 # 一般署名/信息行：“短标签：内容”（如“封面：左意辰”“录音师：音桃”
 # “人声录音室：Hot Music Studio”）。左侧是不超过 12 字的短标签，右侧有内容。
 _LABEL_LINE_RE = re.compile(
@@ -108,7 +125,9 @@ def _search_song(title: str, artist: str):
 
 def is_credit_line(text: str) -> bool:
     """是否为制作名单/署名信息/占位提示等非歌词行（用于 OCR 行过滤）。"""
-    if _CREDIT_RE.match(text) or _PLACEHOLDER_RE.search(text):
+    if (_CREDIT_RE.match(text) or _CREDIT_PREFIX_RE.match(text)
+            or _COPYRIGHT_RE.search(text) or _EN_CREDIT_RE.match(text or "")
+            or _PLACEHOLDER_RE.search(text)):
         return True
     m = _LABEL_LINE_RE.match(text or "")
     return bool(m and not _SPEECH_PREFIX_RE.search(m.group(1)))
